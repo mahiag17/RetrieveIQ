@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://retrieveiq.local/schemas/benchmark.schema.json",
+  "title": "RetrieveIQ Benchmark Corpus Schema",
+  "description": "Validation schema for the RetrieveIQ Phase 1 research paper benchmark corpus.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "documents", "questions"],
+  "properties": {
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "documents": {
+      "type": "array",
+      "minItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "doc_id",
+          "title",
+          "filename",
+          "source_url",
+          "arxiv_id",
+          "authors",
+          "year",
+          "page_count"
+        ],
+        "properties": {
+          "doc_id": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]+$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "filename": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]+\\.pdf$"
+          },
+          "source_url": {
+            "type": "string",
+            "format": "uri",
+            "pattern": "^https://"
+          },
+          "arxiv_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "authors": {
+            "type": "string",
+            "minLength": 1
+          },
+          "year": {
+            "type": "integer",
+            "minimum": 2000,
+            "maximum": 2100
+          },
+          "page_count": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      }
+    },
+    "questions": {
+      "type": "array",
+      "minItems": 45,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "question_id",
+              "question",
+              "is_answerable",
+              "question_type",
+              "section",
+              "expected_answer",
+              "doc_id",
+              "page_number",
+              "supporting_evidence"
+            ],
+            "properties": {
+              "question_id": {
+                "type": "string",
+                "pattern": "^q_[0-9]{3}$"
+              },
+              "question": {
+                "type": "string",
+                "minLength": 10
+              },
+              "is_answerable": {
+                "const": true
+              },
+              "question_type": {
+                "type": "string",
+                "enum": ["factual", "conceptual", "technical"]
+              },
+              "section": {
+                "type": "string",
+                "minLength": 1
+              },
+              "expected_answer": {
+                "type": "string",
+                "minLength": 5
+              },
+              "doc_id": {
+                "type": "string",
+                "pattern": "^[a-z0-9_]+$"
+              },
+              "page_number": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "supporting_evidence": {
+                "type": "string",
+                "minLength": 15
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "question_id",
+              "question",
+              "is_answerable",
+              "question_type",
+              "unanswerable_reason"
+            ],
+            "properties": {
+              "question_id": {
+                "type": "string",
+                "pattern": "^q_[0-9]{3}$"
+              },
+              "question": {
+                "type": "string",
+                "minLength": 10
+              },
+              "is_answerable": {
+                "const": false
+              },
+              "question_type": {
+                "const": "unanswerable"
+              },
+              "unanswerable_reason": {
+                "type": "string",
+                "minLength": 10
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

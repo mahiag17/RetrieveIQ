@@ -1,0 +1,641 @@
+{
+  "version": "1.0.0",
+  "documents": [
+    {
+      "doc_id": "attention_is_all_you_need",
+      "title": "Attention Is All You Need",
+      "filename": "attention_is_all_you_need.pdf",
+      "source_url": "https://arxiv.org/pdf/1706.03762.pdf",
+      "arxiv_id": "1706.03762v7",
+      "authors": "Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N. Gomez, Lukasz Kaiser, Illia Polosukhin",
+      "year": 2017,
+      "page_count": 15
+    },
+    {
+      "doc_id": "bert",
+      "title": "BERT: Pre-training of Deep Bidirectional Transformers for Language Understanding",
+      "filename": "bert.pdf",
+      "source_url": "https://arxiv.org/pdf/1810.04805.pdf",
+      "arxiv_id": "1810.04805v2",
+      "authors": "Jacob Devlin, Ming-Wei Chang, Kenton Lee, Kristina Toutanova",
+      "year": 2018,
+      "page_count": 16
+    },
+    {
+      "doc_id": "gpt3",
+      "title": "Language Models are Few-Shot Learners",
+      "filename": "gpt3.pdf",
+      "source_url": "https://arxiv.org/pdf/2005.14165.pdf",
+      "arxiv_id": "2005.14165v4",
+      "authors": "Tom B. Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, et al.",
+      "year": 2020,
+      "page_count": 75
+    },
+    {
+      "doc_id": "rag",
+      "title": "Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks",
+      "filename": "rag.pdf",
+      "source_url": "https://arxiv.org/pdf/2005.11401.pdf",
+      "arxiv_id": "2005.11401v4",
+      "authors": "Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni, Vladimir Karpukhin, et al.",
+      "year": 2020,
+      "page_count": 19
+    },
+    {
+      "doc_id": "sentence_bert",
+      "title": "Sentence-BERT: Sentence Embeddings using Siamese BERT-Networks",
+      "filename": "sentence_bert.pdf",
+      "source_url": "https://arxiv.org/pdf/1908.10084.pdf",
+      "arxiv_id": "1908.10084v1",
+      "authors": "Nils Reimers, Iryna Gurevych",
+      "year": 2019,
+      "page_count": 11
+    },
+    {
+      "doc_id": "dpr",
+      "title": "Dense Passage Retrieval for Open-Domain Question Answering",
+      "filename": "dpr.pdf",
+      "source_url": "https://arxiv.org/pdf/2004.04906.pdf",
+      "arxiv_id": "2004.04906v3",
+      "authors": "Vladimir Karpukhin, Barlas Oguz, Sewon Min, Patrick Lewis, Ledell Wu, Sergey Edunov, Danqi Chen, Wen-tau Yih",
+      "year": 2020,
+      "page_count": 13
+    },
+    {
+      "doc_id": "colbert",
+      "title": "ColBERT: Efficient and Effective Passage Search via Contextualized Late Interaction over BERT",
+      "filename": "colbert.pdf",
+      "source_url": "https://arxiv.org/pdf/2004.12832.pdf",
+      "arxiv_id": "2004.12832v2",
+      "authors": "Omar Khattab, Matei Zaharia",
+      "year": 2020,
+      "page_count": 10
+    },
+    {
+      "doc_id": "lora",
+      "title": "LoRA: Low-Rank Adaptation of Large Language Models",
+      "filename": "lora.pdf",
+      "source_url": "https://arxiv.org/pdf/2106.09685.pdf",
+      "arxiv_id": "2106.09685v2",
+      "authors": "Edward Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, Weizhu Chen",
+      "year": 2021,
+      "page_count": 26
+    },
+    {
+      "doc_id": "resnet",
+      "title": "Deep Residual Learning for Image Recognition",
+      "filename": "resnet.pdf",
+      "source_url": "https://arxiv.org/pdf/1512.03385.pdf",
+      "arxiv_id": "1512.03385v1",
+      "authors": "Kaiming He, Xiangyu Zhang, Shaoqing Ren, Jian Sun",
+      "year": 2015,
+      "page_count": 12
+    }
+  ],
+  "questions": [
+    {
+      "question_id": "q_001",
+      "question": "What BLEU score did the Transformer achieve on the WMT 2014 English-to-German translation task, and by how much did it improve over existing best results?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "Abstract",
+      "expected_answer": "The Transformer achieved 28.4 BLEU on the WMT 2014 English-to-German translation task, improving over existing best results (including ensembles) by over 2 BLEU.",
+      "doc_id": "attention_is_all_you_need",
+      "page_number": 1,
+      "supporting_evidence": "Our model achieves 28.4 BLEU on the WMT 2014 English-to-German translation task, improving over the existing best results, including ensembles, by over 2 BLEU."
+    },
+    {
+      "question_id": "q_002",
+      "question": "How many layers does the Transformer encoder contain, what are its two sub-layers per layer, and what output dimension do all sub-layers produce?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "3.1 Encoder and Decoder Stacks",
+      "expected_answer": "The encoder consists of a stack of N = 6 identical layers, each with a multi-head self-attention mechanism and a position-wise fully connected feed-forward network. All sub-layers and embedding layers produce outputs of dimension d_model = 512.",
+      "doc_id": "attention_is_all_you_need",
+      "page_number": 3,
+      "supporting_evidence": "The encoder is composed of a stack of N = 6 identical layers. Each layer has two sub-layers. The first is a multi-head self-attention mechanism, and the second is a simple, position-wise fully connected feed-forward network. We employ a residual connection [11] around each of the two sub-layers, followed by layer normalization [1]. That is, the output of each sub-layer is LayerNorm(x + Sublayer(x)), where Sublayer(x) is the function implemented by the sub-layer itself. To facilitate these residual connections, all sub-layers in the model, as well as the embedding layers, produce outputs of dimension dmodel = 512."
+    },
+    {
+      "question_id": "q_003",
+      "question": "Why does Scaled Dot-Product Attention scale the query-key dot products by 1/sqrt(d_k) for large values of d_k?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "3.2.1 Scaled Dot-Product Attention",
+      "expected_answer": "For large values of d_k, dot products grow large in magnitude, pushing the softmax function into regions with extremely small gradients; scaling by 1/sqrt(d_k) counteracts this effect.",
+      "doc_id": "attention_is_all_you_need",
+      "page_number": 4,
+      "supporting_evidence": "We suspect that for large values of dk, the dot products grow large in magnitude, pushing the softmax function into regions where it has extremely small gradients 4. To counteract this effect, we scale the dot products by 1√dk ."
+    },
+    {
+      "question_id": "q_004",
+      "question": "Why did the Transformer authors choose sinusoidal positional encodings over learned positional embeddings?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "3.5 Positional Encoding",
+      "expected_answer": "Although both versions produced nearly identical results, they chose sinusoidal positional encodings because they may allow the model to extrapolate to sequence lengths longer than those encountered during training.",
+      "doc_id": "attention_is_all_you_need",
+      "page_number": 6,
+      "supporting_evidence": "We also experimented with using learned positional embeddings [9] instead, and found that the two versions produced nearly identical results (see Table 3 row (E)). We chose the sinusoidal version because it may allow the model to extrapolate to sequence lengths longer than the ones encountered during training."
+    },
+    {
+      "question_id": "q_005",
+      "question": "Which optimizer, beta hyperparameters, epsilon, and warmup step count were used to train the Transformer?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "5.3 Optimizer",
+      "expected_answer": "The authors used the Adam optimizer with beta1 = 0.9, beta2 = 0.98, epsilon = 10^-9, and warmup_steps = 4000.",
+      "doc_id": "attention_is_all_you_need",
+      "page_number": 7,
+      "supporting_evidence": "We used the Adam optimizer [20] with β1 = 0.9, β2 = 0.98 and ϵ = 10−9. We varied the learning rate over the course of training, according to the formula: lrate = d−0.5 model · min(step_num−0.5, step_num · warmup_steps−1.5) (3) This corresponds to increasing the learning rate linearly for the first warmup_steps training steps, and decreasing it thereafter proportionally to the inverse square root of the step number. We used warmup_steps = 4000."
+    },
+    {
+      "question_id": "q_006",
+      "question": "What are the layer count (L), hidden size (H), attention heads (A), and total parameter counts for BERT_BASE and BERT_LARGE?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "3 BERT",
+      "expected_answer": "BERT_BASE has L=12 layers, H=768 hidden size, A=12 attention heads, and 110M parameters; BERT_LARGE has L=24 layers, H=1024 hidden size, A=16 attention heads, and 340M parameters.",
+      "doc_id": "bert",
+      "page_number": 3,
+      "supporting_evidence": "We primarily report results on two model sizes: BERTBASE (L=12, H=768, A=12, Total Parameters=110M) and BERTLARGE (L=24, H=1024, A=16, Total Parameters=340M)."
+    },
+    {
+      "question_id": "q_007",
+      "question": "In BERT's Masked Language Model (MLM) pre-training, what percentage of token positions are chosen for prediction, and how are they replaced?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "3.1 Pre-training BERT",
+      "expected_answer": "15% of token positions are chosen at random; each chosen token is replaced with [MASK] 80% of the time, a random token 10% of the time, and kept unchanged 10% of the time.",
+      "doc_id": "bert",
+      "page_number": 4,
+      "supporting_evidence": "The training data generator chooses 15% of the token positions at random for prediction. If the i-th token is chosen, we replace the i-th token with (1) the [MASK] token 80% of the time (2) a random token 10% of the time (3) the unchanged i-th token 10% of the time."
+    },
+    {
+      "question_id": "q_008",
+      "question": "Which corpora were used to pre-train BERT, and why was a document-level corpus critical rather than a shuffled sentence-level corpus?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "3.1 Pre-training BERT",
+      "expected_answer": "BERT was pre-trained on BooksCorpus (800M words) and English Wikipedia (2,500M words); a document-level corpus was critical rather than a shuffled sentence-level corpus in order to extract long contiguous sequences.",
+      "doc_id": "bert",
+      "page_number": 5,
+      "supporting_evidence": "For the pre-training corpus we use the BooksCorpus (800M words) (Zhu et al., 2015) and English Wikipedia (2,500M words). For Wikipedia we extract only the text passages and ignore lists, tables, and headers. It is critical to use a document-level corpus rather than a shuffled sentence-level corpus such as the Billion Word Benchmark (Chelba et al., 2013) in order to extract long contiguous sequences."
+    },
+    {
+      "question_id": "q_009",
+      "question": "Why does the BERT paper argue that concatenating separate left-to-right (LTR) and right-to-left (RTL) models is inferior to a single deep bidirectional model?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "5.1 Effect of Pre-training Tasks",
+      "expected_answer": "Separate LTR and RTL models are twice as expensive as a single bidirectional model, non-intuitive for tasks like QA because the RTL model cannot condition the answer on the question, and strictly less powerful than a deep bidirectional model that uses both left and right context at every layer.",
+      "doc_id": "bert",
+      "page_number": 8,
+      "supporting_evidence": "We recognize that it would also be possible to train separate LTR and RTL models and represent each token as the concatenation of the two models, as ELMo does. However: (a) this is twice as expensive as a single bidirectional model; (b) this is non-intuitive for tasks like QA, since the RTL model would not be able to condition the answer on the question; (c) this it is strictly less powerful than a deep bidirectional model, since it can use both left and right context at every layer."
+    },
+    {
+      "question_id": "q_010",
+      "question": "When evaluating BERT_BASE in a feature-based approach on CoNLL-2003 NER without fine-tuning BERT parameters, which representation strategy performed best?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "5.3 Feature-based Approach with BERT",
+      "expected_answer": "Concatenating the token representations from the top four hidden layers performed best, trailing full fine-tuning by only 0.3 F1.",
+      "doc_id": "bert",
+      "page_number": 9,
+      "supporting_evidence": "The best performing method concatenates the token representations from the top four hidden layers of the pre-trained Transformer, which is only 0.3 F1 behind fine-tuning the entire model."
+    },
+    {
+      "question_id": "q_011",
+      "question": "How is the Few-Shot (FS) evaluation setting defined in the GPT-3 paper, and how many demonstrations K are typically used?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "2 Approach",
+      "expected_answer": "Few-Shot (FS) gives the model a few demonstrations of the task at inference time as conditioning with no weight updates allowed, typically setting K between 10 and 100 examples to fit inside the 2048-token context window.",
+      "doc_id": "gpt3",
+      "page_number": 6,
+      "supporting_evidence": "Few-Shot (FS) is the term we will use in this work to refer to the setting where the model is given a few demonstrations of the task at inference time as conditioning [RWC+19], but no weight updates are allowed. As shown in Figure 2.1, for a typical dataset an example has a context and a desired completion (for example an English sentence and the French translation), and few-shot works by giving K examples of context and completion, and then one final example of context, with the model expected to provide the completion. We typically set K in the range of 10 to 100 as this is how many examples can fit in the model’s context window (nctx = 2048)."
+    },
+    {
+      "question_id": "q_012",
+      "question": "What are the layer count, d_model, attention heads, d_head, batch size, learning rate, and total training tokens for GPT-3 175B?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "2.1 Model and Architectures",
+      "expected_answer": "GPT-3 175B has 96 layers, d_model = 12,288, 96 attention heads, d_head = 128, batch size = 3.2M tokens, learning rate = 0.6 x 10^-4, and was trained for 300 billion tokens.",
+      "doc_id": "gpt3",
+      "page_number": 8,
+      "supporting_evidence": "GPT-3 175B or “GPT-3” 175.0B 96 12288 96 128 3.2M 0.6 × 10−4 Table 2.1: Sizes, architectures, and learning hyper-parameters (batch size in tokens and learning rate) of the models which we trained. All models were trained for a total of 300 billion tokens."
+    },
+    {
+      "question_id": "q_013",
+      "question": "Which five datasets make up GPT-3's training mixture, and what training mix weights were assigned to each?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "2.2 Training Dataset",
+      "expected_answer": "GPT-3 was trained on filtered Common Crawl (60%), WebText2 (22%), Books1 (8%), Books2 (8%), and Wikipedia (3%).",
+      "doc_id": "gpt3",
+      "page_number": 9,
+      "supporting_evidence": "Common Crawl (filtered) 410 billion 60% 0.44 WebText2 19 billion 22% 2.9 Books1 12 billion 8% 1.9 Books2 55 billion 8% 0.43 Wikipedia 3 billion 3% 3.4 Table 2.2: Datasets used to train GPT-3."
+    },
+    {
+      "question_id": "q_014",
+      "question": "Why did the GPT-3 authors evaluate zero-shot perplexity on Penn Tree Bank (PTB) while omitting Wikipedia tasks and the One-Billion Word benchmark?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "3.1.1 Language Modeling",
+      "expected_answer": "The Wikipedia-related tasks and One-Billion Word benchmark overlapped heavily with GPT-3's training set, whereas PTB predates the modern internet and avoided contamination; GPT-3 achieved a new state-of-the-art perplexity of 20.50 on PTB.",
+      "doc_id": "gpt3",
+      "page_number": 11,
+      "supporting_evidence": "We omit the 4 Wikipedia-related tasks in that work because they are entirely contained in our training data, and we also omit the one-billion word benchmark due to a high fraction of the dataset being contained in our training set. PTB escapes these issues due to predating the modern internet. Our largest model sets a new SOTA on PTB by a substantial margin of 15 points, achieving a perplexity of 20.50."
+    },
+    {
+      "question_id": "q_015",
+      "question": "What structural limitation in GPT-3 do the authors cite as a possible reason for lagging few-shot performance on comparison tasks like WIC and ANLI?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "5 Limitations",
+      "expected_answer": "GPT-3 uses a purely autoregressive architecture without bidirectional architectures or denoising objectives, which hurts tasks involving looking back and comparing two pieces of content such as WIC, ANLI, QuAC, and RACE.",
+      "doc_id": "gpt3",
+      "page_number": 33,
+      "supporting_evidence": "We focused on exploring in-context learning behavior in autoregressive language models because it is straightforward to both sample and compute likelihoods with this model class. As a result our experiments do not include any bidirectional architectures or other training objectives such as denoising. This is a noticeable difference from much of the recent literature, which has documented improved fine-tuning performance when using these approaches over standard language models [RSR+19]. Thus our design decision comes at the cost of potentially worse performance on tasks which empirically benefit from bidirectionality. This may include fill-in-the-blank tasks, tasks that involve looking back and comparing two pieces of content, or tasks that require re-reading or carefully considering a long passage and then generating a very short answer. This could be a possible explanation for GPT-3’s lagging few-shot performance on a few of the tasks, such as WIC (which involves comparing the use of a word in two sentences), ANLI (which involves comparing two sentences to see if one implies the other), and several reading comprehension tasks (e.g. QuAC and RACE)."
+    },
+    {
+      "question_id": "q_016",
+      "question": "How do the RAG-Sequence and RAG-Token models differ in how they use retrieved documents during sequence generation?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "2 Methods",
+      "expected_answer": "RAG-Sequence uses the same retrieved document to predict every target token in the sequence, whereas RAG-Token can predict each target token based on a different retrieved document.",
+      "doc_id": "rag",
+      "page_number": 3,
+      "supporting_evidence": "In one approach, RAG-Sequence, the model uses the same document to predict each target token. The second approach, RAG-Token, can predict each target token based on a different document."
+    },
+    {
+      "question_id": "q_017",
+      "question": "Which pre-trained models are used as the retriever and generator components in RAG?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "2.2 & 2.3 Retriever and Generator",
+      "expected_answer": "RAG uses a DPR bi-encoder retriever with BERT_BASE document and query encoders as its non-parametric memory, and BART-large (400M parameters) as its parametric seq2seq generator.",
+      "doc_id": "rag",
+      "page_number": 3,
+      "supporting_evidence": "where d(z) is a dense representation of a document produced by a BERTBASE document encoder [8], and q(x) a query representation produced by a query encoder, also based on BERTBASE. Calculating top-k(pη(·|x)), the list of k documents z with highest prior probability pη(z|x), is a Maximum Inner Product Search (MIPS) problem, which can be approximately solved in sub-linear time [23]. We use a pre-trained bi-encoder from DPR to initialize our retriever and to build the document index. This retriever was trained to retrieve documents which contain answers to TriviaQA [24] questions and Natural Questions [29]. We refer to the document index as the non-parametric memory. 2.3 Generator: BART The generator component pθ(yi|x,z,y1:i−1) could be modelled using any encoder-decoder. We use BART-large [32], a pre-trained seq2seq transformer [58] with 400M parameters."
+    },
+    {
+      "question_id": "q_018",
+      "question": "Why does RAG keep the document encoder (BERT_d) and document index fixed during fine-tuning?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "2.4 Training",
+      "expected_answer": "Updating BERT_d during training is costly because it requires periodically rebuilding the document index (like REALM); keeping it fixed and fine-tuning only the query encoder BERT_q and the BART generator is sufficient for strong performance.",
+      "doc_id": "rag",
+      "page_number": 4,
+      "supporting_evidence": "Updating the document encoder BERTd during training is costly as it requires the document index to be periodically updated as REALM does during pre-training [20]. We do not find this step necessary for strong performance, and keep the document encoder (and index) fixed, only fine-tuning the query encoder BERTq and the BART generator."
+    },
+    {
+      "question_id": "q_019",
+      "question": "On the Natural Questions (NQ) open-domain QA benchmark, what test Exact Match scores did RAG-Token and RAG-Sequence achieve compared to DPR?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "4.1 Open-domain Question Answering",
+      "expected_answer": "On Natural Questions, RAG-Sequence achieved 44.5 EM and RAG-Token achieved 44.1 EM, outperforming DPR's 41.5 EM.",
+      "doc_id": "rag",
+      "page_number": 6,
+      "supporting_evidence": "DPR [26] 41.5 57.9/ - 41.1 50.6 RAG-Token 44.1 55.2/66.1 45.5 50.0 RAG-Seq. 44.5 56.8/68.0 45.2 52.2"
+    },
+    {
+      "question_id": "q_020",
+      "question": "In RAG's index hot-swapping experiment on 2016 vs. 2018 world leaders, what accuracy did RAG achieve with matched vs. mismatched indices?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "4.5 Additional Results",
+      "expected_answer": "RAG achieved 70% accuracy with the 2016 index for 2016 leaders and 68% with the 2018 index for 2018 leaders, whereas mismatched indices dropped to 12% (2018 index on 2016 leaders) and 4% (2016 index on 2018 leaders).",
+      "doc_id": "rag",
+      "page_number": 8,
+      "supporting_evidence": "RAG answers 70% correctly using the 2016 index for 2016 world leaders and 68% using the 2018 index for 2018 world leaders. Accuracy with mismatched indices is low (12% with the 2018 index and 2016 leaders, 4% with the 2016 index and 2018 leaders). This shows we can update RAG’s world knowledge by simply replacing its non-parametric memory."
+    },
+    {
+      "question_id": "q_021",
+      "question": "How does Sentence-BERT (SBERT) reduce the time required to find the most similar pair in a collection of 10,000 sentences compared to BERT/RoBERTa?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "Abstract",
+      "expected_answer": "BERT/RoBERTa requires roughly 50 million pair inferences (~65 hours), whereas SBERT derives fixed sentence embeddings compared via cosine similarity, reducing the effort to about 5 seconds.",
+      "doc_id": "sentence_bert",
+      "page_number": 1,
+      "supporting_evidence": "Finding the most similar pair in a collection of 10,000 sentences requires about 50 million inference computations (~65 hours) with BERT. The construction of BERT makes it unsuitable for semantic similarity search as well as for unsupervised tasks like clustering. In this publication, we present Sentence-BERT (SBERT), a modification of the pretrained BERT network that use siamese and triplet network structures to derive semantically meaningful sentence embeddings that can be compared using cosine-similarity. This reduces the effort for finding the most similar pair from 65 hours with BERT / RoBERTa to about 5 seconds with SBERT, while maintaining the accuracy from BERT."
+    },
+    {
+      "question_id": "q_022",
+      "question": "What three pooling strategies does SBERT experiment with to derive sentence embeddings, and which strategy is the default?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "3 Model",
+      "expected_answer": "SBERT experiments with CLS-token output, MEAN pooling of all output vectors (the default configuration), and MAX-over-time pooling.",
+      "doc_id": "sentence_bert",
+      "page_number": 3,
+      "supporting_evidence": "SBERT adds a pooling operation to the output of BERT / RoBERTa to derive a fixed sized sentence embedding. We experiment with three pooling strategies: Using the output of the CLS-token, computing the mean of all output vectors (MEAN-strategy), and computing a max-over-time of the output vectors (MAX-strategy). The default configuration is MEAN."
+    },
+    {
+      "question_id": "q_023",
+      "question": "Which datasets and optimization hyperparameters were used to train SBERT-NLI?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "3.1 Training Details",
+      "expected_answer": "SBERT was fine-tuned on SNLI (570,000 pairs) and MultiNLI (430,000 pairs) with a 3-way softmax classifier for 1 epoch, batch size 16, Adam optimizer with learning rate 2e-5, and linear warmup over 10% of the training data.",
+      "doc_id": "sentence_bert",
+      "page_number": 4,
+      "supporting_evidence": "The SNLI is a collection of 570,000 sentence pairs annotated with the labels contradiction, eintailment, and neutral. MultiNLI contains 430,000 sentence pairs and covers a range of genres of spoken and written text. We fine-tune SBERT with a 3-way softmax-classifier objective function for one epoch. We used a batch-size of 16, Adam optimizer with learning rate 2e−5, and a linear learning rate warm-up over 10% of the training data. Our default pooling strategy is MEAN."
+    },
+    {
+      "question_id": "q_024",
+      "question": "How did raw averaged BERT embeddings and BERT CLS-token vectors perform on unsupervised STS tasks compared to averaged GloVe embeddings?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "4.1 Unsupervised STS",
+      "expected_answer": "Averaging raw BERT embeddings achieved an average Spearman correlation of 54.81 and using the CLS-token achieved 29.19—both worse than averaging GloVe embeddings (61.32).",
+      "doc_id": "sentence_bert",
+      "page_number": 4,
+      "supporting_evidence": "The results shows that directly using the output of BERT leads to rather poor performances. Averaging the BERT embeddings achieves an average correlation of only 54.81, and using the CLS-token output only achieves an average correlation of 29.19. Both are worse than computing average GloVe embeddings."
+    },
+    {
+      "question_id": "q_025",
+      "question": "Why did SBERT drop by roughly 7 Spearman points compared to BERT in the cross-topic Argument Facet Similarity (AFS) evaluation?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "4.3 Argument Facet Similarity",
+      "expected_answer": "BERT uses cross-attention to compare both sentences word-by-word directly, whereas SBERT must independently encode each sentence from an unseen topic into a vector space where matching claims and reasoning are close, which requires training on more than two topics.",
+      "doc_id": "sentence_bert",
+      "page_number": 5,
+      "supporting_evidence": "However, in the cross-topic evaluation, we observe a performance drop of SBERT by about 7 points Spearman correlation. To be considered similar, arguments should address the same claims and provide the same reasoning. BERT is able to use attention to compare directly both sentences (e.g. word-by-word comparison), while SBERT must map individual sentences from an unseen topic to a vector space such that arguments with similar claims and reasons are close. This is a much more challenging task, which appears to require more than just two topics for training to work on-par with BERT."
+    },
+    {
+      "question_id": "q_026",
+      "question": "Why is dense latent semantic retrieval complementary to sparse representations such as TF-IDF or BM25 in open-domain QA?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "1 Introduction",
+      "expected_answer": "Term-based sparse methods fail when a question and passage use different tokens (such as 'bad guy' vs. 'villain'), whereas dense representations can map synonyms and paraphrases to nearby vectors.",
+      "doc_id": "dpr",
+      "page_number": 1,
+      "supporting_evidence": "Conversely, the dense, latent semantic encoding is complementary to sparse representations by design. For example, synonyms or paraphrases that consist of completely different tokens may still be mapped to vectors close to each other. Consider the question “Who is the bad guy in lord of the rings?”, which can be answered from the context “Sala Baker is best known for portraying the villain Sauron in the Lord of the Rings trilogy.” A term-based system would have difficulty retrieving such a context, while a dense retrieval system would be able to better match “bad guy” with “villain” and fetch the correct context."
+    },
+    {
+      "question_id": "q_027",
+      "question": "How are DPR's question and passage encoders implemented, and what output embedding dimension do they produce?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "3.1 Overview",
+      "expected_answer": "DPR uses two independent uncased BERT-base networks and takes the [CLS] token representation as the output, yielding dimension d = 768.",
+      "doc_id": "dpr",
+      "page_number": 3,
+      "supporting_evidence": "Encoders Although in principle the question and passage encoders can be implemented by any neural networks, in this work we use two independent BERT (Devlin et al., 2019) networks (base, uncased) and take the representation at the [CLS] token as the output, so d = 768."
+    },
+    {
+      "question_id": "q_028",
+      "question": "How was the Wikipedia dump pre-processed into passages for DPR, and how many total passages were indexed?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "4.1 Wikipedia Data Pre-processing",
+      "expected_answer": "Using the Dec. 20, 2018 English Wikipedia dump with DrQA pre-processing (removing tables, info-boxes, lists, and disambiguation pages), each article was split into disjoint 100-word blocks prepended with its article title and [SEP], yielding 21,015,324 passages.",
+      "doc_id": "dpr",
+      "page_number": 4,
+      "supporting_evidence": "Following (Lee et al., 2019), we use the English Wikipedia dump from Dec. 20, 2018 as the source documents for answering questions. We first apply the pre-processing code released in DrQA (Chen et al., 2017) to extract the clean, text-portion of articles from the Wikipedia dump. This step removes semi-structured data, such as tables, info-boxes, lists, as well as the disambiguation pages. We then split each article into multiple, disjoint text blocks of 100 words as passages, serving as our basic retrieval units, following (Wang et al., 2019), which results in 21,015,324 passages in the end.5 Each passage is also prepended with the title of the Wikipedia article where the passage is from, along with an [SEP] token."
+    },
+    {
+      "question_id": "q_029",
+      "question": "Why did DPR perform worse than BM25 on SQuAD while outperforming BM25 on the other QA datasets?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "5.1 Main Results",
+      "expected_answer": "SQuAD annotators wrote questions after seeing the passage (creating high lexical overlap that favors BM25), and SQuAD was collected from only 500+ Wikipedia articles, resulting in an extremely biased distribution.",
+      "doc_id": "dpr",
+      "page_number": 5,
+      "supporting_evidence": "We conjecture that the lower performance on SQuAD is due to two reasons. First, the annotators wrote questions after seeing the passage. As a result, there is a high lexical overlap between passages and questions, which gives BM25 a clear advantage. Second, the data was collected from only 500+ Wikipedia articles and thus the distribution of training examples is extremely biased, as argued previously by Lee et al. (2019)."
+    },
+    {
+      "question_id": "q_030",
+      "question": "How did DPR with FAISS compare to Lucene BM25 in query serving throughput and index construction time on 21 million passages?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "5.4 Run-time Efficiency",
+      "expected_answer": "DPR with an in-memory FAISS index processed 995.0 questions/sec (top 100 passages) vs. 23.7 questions/sec per CPU thread for Lucene BM25; however, DPR took ~8.8 hours on 8 GPUs to compute embeddings plus 8.5 hours to build the FAISS index, compared to ~30 minutes for Lucene.",
+      "doc_id": "dpr",
+      "page_number": 7,
+      "supporting_evidence": "With the help of FAISS in-memory index for real-valued vectors10, DPR can be made incredibly efficient, processing 995.0 questions per second, returning top 100 passages per question. In contrast, BM25/Lucene (implemented in Java, using file index) processes 23.7 questions per second per CPU thread. On the other hand, the time required for building an index for dense vectors is much longer. Computing dense embeddings on 21-million passages is resource intensive, but can be easily parallelized, taking roughly 8.8 hours on 8 GPUs. However, building the FAISS index on 21-million vectors on a single server takes 8.5 hours. In comparison, building an inverted index using Lucene is much cheaper and takes only about 30 minutes in total."
+    },
+    {
+      "question_id": "q_031",
+      "question": "How does ColBERT's late interaction mechanism combine fine-grained matching with offline document pre-computation?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "1 Introduction",
+      "expected_answer": "ColBERT encodes queries and documents separately into contextualized embeddings (enabling offline pre-computation of document vectors) and delays interaction until a MaxSim step where each query embedding takes its maximum similarity over document embeddings and outputs are summed across query terms.",
+      "doc_id": "colbert",
+      "page_number": 2,
+      "supporting_evidence": "In this work, we observe that the fine-grained matching of interaction-based models and the pre-computation of document representations of representation-based models can be combined by retaining yet judiciously delaying the query–document interaction. Figure 2 (d) illustrates an architecture that precisely does so. As illustrated, every query embedding interacts with all document embeddings via a MaxSim operator, which computes maximum similarity (e.g., cosine similarity), and the scalar outputs of these operators are summed across query terms."
+    },
+    {
+      "question_id": "q_032",
+      "question": "How does ColBERT distinguish query and document sequences in its shared BERT encoder, and what is query augmentation?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "3.2 Query & Document Encoders",
+      "expected_answer": "ColBERT prepends [Q] to queries and [D] to documents after [CLS]. Query augmentation pads queries shorter than N_q tokens with BERT [mask] tokens so BERT produces extra query embeddings to softly expand or re-weigh query terms.",
+      "doc_id": "colbert",
+      "page_number": 4,
+      "supporting_evidence": "We share a single BERT model among our query and document encoders but distinguish input sequences that correspond to queries and documents by prepending a special token [Q] to queries and another token [D] to documents. Query Encoder. Given a textual query q, we tokenize it into its BERT-based WordPiece [35] tokens q1q2 ...ql . We prepend the token [Q] to the query. We place this token right after BERT’s sequence-start token [CLS]. If the query has fewer than a pre-defined number of tokens Nq, we pad it with BERT’s special [mask] tokens up to length Nq (otherwise, we truncate it to the first Nq tokens). This padded sequence of input tokens is then passed into BERT’s deep transformer architecture, which computes a contextualized representation of each token. We denote the padding with masked tokens as query augmentation, a step that allows BERT to produce query-based embeddings at the positions corresponding to these masks."
+    },
+    {
+      "question_id": "q_033",
+      "question": "Why does ColBERT's document encoder filter out embeddings corresponding to punctuation symbols?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "3.2 Query & Document Encoders",
+      "expected_answer": "It filters out punctuation embeddings (using a pre-defined list) to reduce the number of embeddings stored per document, hypothesizing that punctuation embeddings are unnecessary for effectiveness.",
+      "doc_id": "colbert",
+      "page_number": 4,
+      "supporting_evidence": "After passing this input sequence through BERT and the subsequent linear layer, the document encoder filters out the embeddings corresponding to punctuation symbols, determined via a pre-defined list. This filtering is meant to reduce the number of embeddings per document, as we hypothesize that (even contextualized) embeddings of punctuation are unnecessary for effectiveness."
+    },
+    {
+      "question_id": "q_034",
+      "question": "What speedup and FLOPs reduction does ColBERT achieve over BERT_base in top-1000 re-ranking on MS MARCO?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "4.2 Quality-Cost Tradeoff: Top-k Re-ranking",
+      "expected_answer": "ColBERT performs no worse in effectiveness than Nogueira and Cho's BERT_base re-ranker while being over 170x faster in latency and requiring 13,900x fewer FLOPs.",
+      "doc_id": "colbert",
+      "page_number": 7,
+      "supporting_evidence": "In contrast with this trend, ColBERT (which employs late interaction over BERTbase) performs no worse than the original adaptation of BERTbase for ranking by Nogueira and Cho [25, 27] and is only marginally less effective than BERTlarge and our training of BERTbase (described above). While highly competitive in effectiveness, ColBERT is orders of magnitude cheaper than BERTbase, in particular, by over 170× in latency and 13,900× in FLOPs."
+    },
+    {
+      "question_id": "q_035",
+      "question": "What distance metric and FAISS IVFPQ parameters did ColBERT use for end-to-end ranking on MS MARCO?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "4.1.2 Implementation",
+      "expected_answer": "ColBERT used squared L2 distance with P = 2,000 FAISS partitions, probing the nearest p = 10 partitions per query embedding to retrieve k' = 1000 vectors, dividing each embedding into s = 16 one-byte sub-vectors (and 16-bit dimensions for stage-two re-ranking).",
+      "doc_id": "colbert",
+      "page_number": 6,
+      "supporting_evidence": "For end-to-end ranking, we use (squared) L2 distance, as we found our faiss index was faster at L2-based retrieval. For our faiss index, we set the number of partitions to P =2,000, and search the nearest p = 10 to each query embedding to retrieve k ′ = k = 1000 document vectors per query embedding. We divide each embedding into s = 16 sub-vectors, each encoded using one byte. To represent the index used for the second stage of our end-to-end retrieval procedure, we use 16-bit values per dimension."
+    },
+    {
+      "question_id": "q_036",
+      "question": "Compared to GPT-3 175B fine-tuned with Adam, by what factors does LoRA reduce trainable parameters and GPU memory requirements?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "Abstract",
+      "expected_answer": "LoRA reduces the number of trainable parameters by 10,000 times and the GPU memory requirement by 3 times.",
+      "doc_id": "lora",
+      "page_number": 1,
+      "supporting_evidence": "Compared to GPT-3 175B fine-tuned with Adam, LoRA can reduce the number of trainable parameters by 10,000 times and the GPU memory requirement by 3 times."
+    },
+    {
+      "question_id": "q_037",
+      "question": "How does LoRA parameterize and initialize its low-rank weight update matrices A and B?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "4.1 Low-Rank-Parametrized Update Matrices",
+      "expected_answer": "For a frozen pre-trained matrix W_0 in R^(d x k), LoRA constrains the update to BA with B in R^(d x r) and A in R^(r x k) where r << min(d, k), initializing A with random Gaussian values and B with zero so BA is zero at initialization, and scaling the update by alpha / r.",
+      "doc_id": "lora",
+      "page_number": 4,
+      "supporting_evidence": "For a pre-trained weight matrix W0 ∈ Rd×k, we constrain its update by representing the latter with a low-rank decomposition W0 + ∆W = W0 + BA, where B ∈ Rd×r,A ∈ Rr×k, and the rank r ≪ min(d,k). During training, W0 is frozen and does not receive gradient updates, while A and B contain trainable parameters. Note both W0 and ∆W = BA are multiplied with the same input, and their respective output vectors are summed coordinate-wise. For h = W0x, our modified forward pass yields: h = W0x + ∆Wx = W0x + BAx (3) We illustrate our reparametrization in Figure 1. We use a random Gaussian initialization for A and zero for B, so ∆W = BA is zero at the beginning of training. We then scale ∆Wx by α r , where α is a constant in r."
+    },
+    {
+      "question_id": "q_038",
+      "question": "Why do adapter layers introduce inference latency and what drawbacks does prefix tuning suffer from according to the LoRA paper?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "3 Aren't Existing Solutions Good Enough?",
+      "expected_answer": "Adapter layers must be processed sequentially, increasing latency especially at small batch sizes (e.g., batch size 1); prefix tuning is difficult to optimize with non-monotonic performance and reduces the sequence length available for downstream tasks.",
+      "doc_id": "lora",
+      "page_number": 3,
+      "supporting_evidence": "However, large neural networks rely on hardware parallelism to keep the latency low, and adapter layers have to be processed sequentially. This makes a difference in the online inference setting where the batch size is typically as small as one."
+    },
+    {
+      "question_id": "q_039",
+      "question": "On GPT-3 175B, what VRAM and checkpoint size reductions did LoRA achieve, and what batching limitation arises when merging weights?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "4.2 Applying LoRA to Transformer",
+      "expected_answer": "LoRA reduced training VRAM from 1.2 TB to 350 GB and checkpoint size by ~10,000x (from 350 GB to 35 MB with r = 4 on W_q and W_v) with a 25% training speedup. When merging A and B into W to eliminate inference latency, it is not straightforward to batch inputs for different tasks with different A and B in a single forward pass.",
+      "doc_id": "lora",
+      "page_number": 5,
+      "supporting_evidence": "On GPT-3 175B, we reduce the VRAM consumption during training from 1.2TB to 350GB. With r = 4 and only the query and value projection matrices being adapted, the checkpoint size is reduced by roughly 10,000× (from 350GB to 35MB)4. This allows us to train with significantly fewer GPUs and avoid I/O bottlenecks. Another benefit is that we can switch between tasks while deployed at a much lower cost by only swapping the LoRA weights as opposed to all the parameters. This allows for the creation of many customized models that can be swapped in and out on the fly on machines that store the pre-trained weights in VRAM. We also observe a 25% speedup during training on GPT-3 175B compared to full fine-tuning5 as we do not need to calculate the gradient for the vast majority of the parameters. LoRA also has its limitations. For example, it is not straightforward to batch inputs to different tasks with different A and B in a single forward pass, if one chooses to absorb A and B into W to eliminate additional inference latency."
+    },
+    {
+      "question_id": "q_040",
+      "question": "What LoRA rank r sufficed when adapting both W_q and W_v on GPT-3 175B, and how did that compare to adapting W_q alone?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "7.2 What Is the Optimal Rank r for LoRA?",
+      "expected_answer": "A rank as small as r = 1 sufficed when adapting both W_q and W_v on WikiSQL and MultiNLI, whereas training W_q alone required a larger rank r.",
+      "doc_id": "lora",
+      "page_number": 10,
+      "supporting_evidence": "Table 6: Validation accuracy on WikiSQL and MultiNLI with different rank r. To our surprise, a rank as small as one suffices for adapting both Wq and Wv on these datasets while training Wq alone needs a larger r."
+    },
+    {
+      "question_id": "q_041",
+      "question": "What is the 'degradation problem' in deep neural networks described in the ResNet paper, and why is it not caused by overfitting?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "1. Introduction",
+      "expected_answer": "As network depth increases, accuracy saturates and then degrades rapidly; this is not caused by overfitting because adding more layers leads to higher training error as well.",
+      "doc_id": "resnet",
+      "page_number": 1,
+      "supporting_evidence": "When deeper networks are able to start converging, a degradation problem has been exposed: with the network depth increasing, accuracy gets saturated (which might be unsurprising) and then degrades rapidly. Unexpectedly, such degradation is not caused by overfitting, and adding more layers to a suitably deep model leads to higher training error, as reported in [11, 42] and thoroughly verified by our experiments."
+    },
+    {
+      "question_id": "q_042",
+      "question": "How do ResNet's identity shortcut connections differ from the gated shortcut connections in highway networks?",
+      "is_answerable": true,
+      "question_type": "conceptual",
+      "section": "2. Related Work",
+      "expected_answer": "Highway networks use data-dependent, parameterized gating functions and represent non-residual functions when gates approach zero; ResNet's identity shortcuts are parameter-free, never closed, and always pass all information through while learning residual functions.",
+      "doc_id": "resnet",
+      "page_number": 2,
+      "supporting_evidence": "Concurrent with our work, “highway networks” [42, 43] present shortcut connections with gating functions [15]. These gates are data-dependent and have parameters, in contrast to our identity shortcuts that are parameter-free. When a gated shortcut is “closed” (approaching zero), the layers in highway networks represent non-residual functions. On the contrary, our formulation always learns residual functions; our identity shortcuts are never closed, and all information is always passed through, with additional residual functions to be learned."
+    },
+    {
+      "question_id": "q_043",
+      "question": "How does a ResNet building block handle cases where the input x and residual mapping F have different dimensions?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "3.2 Identity Mapping by Shortcuts",
+      "expected_answer": "When the dimensions of x and F are not equal (e.g., when changing input/output channels), ResNet performs a linear projection W_s via the shortcut connection to match dimensions: y = F(x, {W_i}) + W_s x.",
+      "doc_id": "resnet",
+      "page_number": 3,
+      "supporting_evidence": "The dimensions of x and F must be equal in Eqn.(1). If this is not the case (e.g., when changing the input/output channels), we can perform a linear projection Ws by the shortcut connections to match the dimensions: y = F(x,{Wi}) + Wsx. (2)"
+    },
+    {
+      "question_id": "q_044",
+      "question": "How is ResNet's 3-layer bottleneck block structured, and why are identity shortcuts especially important for bottleneck architectures?",
+      "is_answerable": true,
+      "question_type": "technical",
+      "section": "4.1 ImageNet Classification",
+      "expected_answer": "The bottleneck block uses a stack of 1x1, 3x3, and 1x1 convolutions where the 1x1 layers reduce and restore dimensions around the 3x3 layer. Identity shortcuts are critical because replacing them with projection shortcuts doubles time complexity and model size.",
+      "doc_id": "resnet",
+      "page_number": 6,
+      "supporting_evidence": "For each residual function F, we use a stack of 3 layers instead of 2 (Fig. 5). The three layers are 1×1, 3×3, and 1×1 convolutions, where the 1×1 layers are responsible for reducing and then increasing (restoring) dimensions, leaving the 3×3 layer a bottleneck with smaller input/output dimensions. Fig. 5 shows an example, where both designs have similar time complexity. The parameter-free identity shortcuts are particularly important for the bottleneck architectures. If the identity shortcut in Fig. 5 (right) is replaced with projection, one can show that the time complexity and model size are doubled, as the shortcut is connected to the two high-dimensional ends."
+    },
+    {
+      "question_id": "q_045",
+      "question": "What FLOP count does the 152-layer ResNet have compared to VGG-16/19, and what top-5 error rates did single-model ResNet-152 and the ResNet ensemble achieve on ImageNet?",
+      "is_answerable": true,
+      "question_type": "factual",
+      "section": "4.1 ImageNet Classification",
+      "expected_answer": "ResNet-152 requires 11.3 billion FLOPs (vs. 15.3/19.6 billion for VGG-16/19), achieved 4.49% single-model top-5 validation error, and reached 3.57% top-5 test error with a six-model ensemble to win 1st place in ILSVRC 2015.",
+      "doc_id": "resnet",
+      "page_number": 7,
+      "supporting_evidence": "Remarkably, although the depth is significantly increased, the 152-layer ResNet (11.3 billion FLOPs) still has lower complexity than VGG-16/19 nets (15.3/19.6 billion FLOPs). The 50/101/152-layer ResNets are more accurate than the 34-layer ones by considerable margins (Table 3 and 4). We do not observe the degradation problem and thus enjoy significant accuracy gains from considerably increased depth. The benefits of depth are witnessed for all evaluation metrics (Table 3 and 4). Comparisons with State-of-the-art Methods. In Table 4 we compare with the previous best single-model results. Our baseline 34-layer ResNets have achieved very competitive accuracy. Our 152-layer ResNet has a single-model top-5 validation error of 4.49%. This single-model result outperforms all previous ensemble results (Table 5). We combine six models of different depth to form an ensemble (only with two 152-layer ones at the time of submitting). This leads to 3.57% top-5 error on the test set (Table 5). This entry won the 1st place in ILSVRC 2015."
+    },
+    {
+      "question_id": "q_046",
+      "question": "What is the exact total parameter count and mixture-of-experts architecture of OpenAI's GPT-4 model?",
+      "is_answerable": false,
+      "question_type": "unanswerable",
+      "unanswerable_reason": "The corpus contains the 2020 GPT-3 paper and 2021 LoRA paper, which predate GPT-4; none of the provided papers describe GPT-4's parameter count or architecture."
+    },
+    {
+      "question_id": "q_047",
+      "question": "How does FlashAttention-2 optimize GPU SRAM tiling and warp partitioning compared to FlashAttention-1?",
+      "is_answerable": false,
+      "question_type": "unanswerable",
+      "unanswerable_reason": "While the Transformer paper introduces scaled dot-product attention, none of the papers in the corpus cover FlashAttention, FlashAttention-2, or GPU SRAM tiling kernels."
+    },
+    {
+      "question_id": "q_048",
+      "question": "What 4-bit NormalFloat quantization and double quantization techniques does QLoRA use to further reduce adapter fine-tuning memory?",
+      "is_answerable": false,
+      "question_type": "unanswerable",
+      "unanswerable_reason": "The corpus includes only the original 2021 LoRA paper, which freezes pre-trained weights without 4-bit NormalFloat quantization or QLoRA."
+    },
+    {
+      "question_id": "q_049",
+      "question": "How does the Qdrant vector database implement HNSW graph persistence and scalar quantization?",
+      "is_answerable": false,
+      "question_type": "unanswerable",
+      "unanswerable_reason": "The retrieval papers in the corpus (RAG, DPR, and ColBERT) use FAISS for vector indexing and do not mention Qdrant or its storage engine."
+    },
+    {
+      "question_id": "q_050",
+      "question": "What PPO clipping epsilon and reward model training hyperparameters were used in OpenAI's InstructGPT RLHF pipeline?",
+      "is_answerable": false,
+      "question_type": "unanswerable",
+      "unanswerable_reason": "The GPT-3 paper only briefly cites learning from human preferences as a future direction and does not cover InstructGPT or PPO reinforcement learning hyperparameters."
+    },
+    {
+      "question_id": "q_051",
+      "question": "How does Mistral 7B combine Grouped-Query Attention (GQA) and Sliding Window Attention (SWA) to lower KV cache memory?",
+      "is_answerable": false,
+      "question_type": "unanswerable",
+      "unanswerable_reason": "None of the nine papers in the corpus discuss Mistral 7B, Grouped-Query Attention, or Sliding Window Attention."
+    },
+    {
+      "question_id": "q_052",
+      "question": "What was the commercial API per-million-token pricing for GPT-3 Davinci in 2023?",
+      "is_answerable": false,
+      "question_type": "unanswerable",
+      "unanswerable_reason": "The 2020 GPT-3 research paper reports compute and energy usage estimates rather than future commercial API pricing."
+    }
+  ]
+}
