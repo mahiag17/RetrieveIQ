@@ -29,6 +29,15 @@ class Settings(BaseSettings):
     qdrant_grpc_port: int = 6334
     qdrant_collection_name: str = "retrieveiq_chunks"
 
+    embedding_model_name: str = "BAAI/bge-small-en-v1.5"
+    embedding_dimension: int = 384
+    embedding_batch_size: int = 32
+    embedding_device: str = "cpu"
+    embedding_normalize: bool = True
+    embedding_query_prefix: str = (
+        "Represent this sentence for searching relevant passages: "
+    )
+
     model_config = SettingsConfigDict(
         env_file=ENV_FILE if ENV_FILE.exists() else ".env",
         env_file_encoding="utf-8",

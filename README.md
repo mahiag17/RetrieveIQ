@@ -36,7 +36,13 @@ docker compose up -d
 docker compose ps
 ```
 
-### 4. Run the FastAPI Backend
+### 4. Apply Database Migrations
+
+```powershell
+.\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
+```
+
+### 5. Run the FastAPI Backend
 
 ```powershell
 cd backend
@@ -52,4 +58,6 @@ curl.exe http://localhost:8000/health
 
 ## Project Documentation
 
-See [PROJECT_CONTEXT.md](./PROJECT_CONTEXT.md) for architecture details, technology stack, and project rules.
+- [PROJECT_CONTEXT.md](./PROJECT_CONTEXT.md) — Architecture details, technology stack, and project rules.
+- [docs/benchmark_corpus.md](./docs/benchmark_corpus.md) — Phase 1 research paper benchmark corpus and validation.
+- [docs/database_schema.md](./docs/database_schema.md) — PostgreSQL schema overview and Alembic migration guide.
