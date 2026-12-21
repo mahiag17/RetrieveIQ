@@ -61,3 +61,5 @@ curl.exe http://localhost:8000/health
 - [PROJECT_CONTEXT.md](./PROJECT_CONTEXT.md) — Architecture details, technology stack, and project rules.
 - [docs/benchmark_corpus.md](./docs/benchmark_corpus.md) — Phase 1 research paper benchmark corpus and validation.
 - [docs/database_schema.md](./docs/database_schema.md) — PostgreSQL schema overview and Alembic migration guide.
+- [docs/embeddings_and_vector_store.md](./docs/embeddings_and_vector_store.md) — BGE embeddings and Qdrant vector store guide.
+- [docs/ingestion_pipeline.md](./docs/ingestion_pipeline.md) — Full PDF ingestion pipeline, CLI usage, and recovery guide.
