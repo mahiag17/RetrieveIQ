@@ -38,6 +38,13 @@ class Settings(BaseSettings):
         "Represent this sentence for searching relevant passages: "
     )
 
+    gemini_api_key: str | None = None
+    gemini_model_name: str = "gemini-2.5-flash"
+    gemini_timeout_seconds: float = 30.0
+
+    retrieval_top_k: int = 5
+    retrieval_max_top_k: int = 20
+
     model_config = SettingsConfigDict(
         env_file=ENV_FILE if ENV_FILE.exists() else ".env",
         env_file_encoding="utf-8",

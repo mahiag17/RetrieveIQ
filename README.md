@@ -63,3 +63,4 @@ curl.exe http://localhost:8000/health
 - [docs/database_schema.md](./docs/database_schema.md) — PostgreSQL schema overview and Alembic migration guide.
 - [docs/embeddings_and_vector_store.md](./docs/embeddings_and_vector_store.md) — BGE embeddings and Qdrant vector store guide.
 - [docs/ingestion_pipeline.md](./docs/ingestion_pipeline.md) — Full PDF ingestion pipeline, CLI usage, and recovery guide.
+- [docs/first_end_to_end_answer.md](./docs/first_end_to_end_answer.md) — Phase 4 dense retrieval, Gemini QA, and `POST /chat` usage guide.

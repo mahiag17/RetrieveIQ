@@ -1,5 +1,6 @@
-"""Embedding generation and vector storage components for RetrieveIQ."""
+"""Embedding generation, dense retrieval, and vector storage components."""
 
+from app.retrieval.dense import DenseRetrievalError, DenseRetriever, RetrievedPassage
 from app.retrieval.embedder import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_DEVICE,
@@ -29,10 +30,13 @@ __all__ = [
     "DEFAULT_MODEL_NAME",
     "DEFAULT_QUERY_PREFIX",
     "DEFAULT_UPSERT_BATCH_SIZE",
+    "DenseRetrievalError",
+    "DenseRetriever",
     "EmbeddingError",
     "EmbeddingGenerator",
     "IncompatibleCollectionError",
     "QdrantVectorStore",
+    "RetrievedPassage",
     "SearchResult",
     "VectorStoreError",
     "chunk_id_to_point_id",
