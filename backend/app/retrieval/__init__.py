@@ -1,4 +1,4 @@
-"""Embedding generation, dense/BM25/hybrid retrieval, and vector storage components."""
+"""Embedding generation, dense/BM25/hybrid retrieval, reranking, and vector storage."""
 
 from app.retrieval.bm25_index import BM25RetrievalError, BM25Retriever, tokenize_text
 from app.retrieval.dense import DenseRetrievalError, DenseRetriever, RetrievedPassage
@@ -18,6 +18,14 @@ from app.retrieval.hybrid import (
     HybridRetriever,
     reciprocal_rank_fusion,
 )
+from app.retrieval.reranker import (
+    DEFAULT_RERANKER_BATCH_SIZE,
+    DEFAULT_RERANKER_MAX_LENGTH,
+    DEFAULT_RERANKER_MODEL_NAME,
+    CrossEncoderReranker,
+    RerankerConfigurationError,
+    RerankingError,
+)
 from app.retrieval.vector_store import (
     ALLOWED_PAYLOAD_KEYS,
     DEFAULT_UPSERT_BATCH_SIZE,
@@ -34,12 +42,16 @@ __all__ = [
     "BM25RetrievalError",
     "BM25Retriever",
     "ChunkMetadata",
+    "CrossEncoderReranker",
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_CANDIDATE_K",
     "DEFAULT_DEVICE",
     "DEFAULT_EMBEDDING_DIMENSION",
     "DEFAULT_MODEL_NAME",
     "DEFAULT_QUERY_PREFIX",
+    "DEFAULT_RERANKER_BATCH_SIZE",
+    "DEFAULT_RERANKER_MAX_LENGTH",
+    "DEFAULT_RERANKER_MODEL_NAME",
     "DEFAULT_RRF_K",
     "DEFAULT_UPSERT_BATCH_SIZE",
     "DenseRetrievalError",
@@ -50,6 +62,8 @@ __all__ = [
     "HybridRetriever",
     "IncompatibleCollectionError",
     "QdrantVectorStore",
+    "RerankerConfigurationError",
+    "RerankingError",
     "RetrievedPassage",
     "SearchResult",
     "VectorStoreError",
