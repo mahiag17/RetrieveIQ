@@ -1,5 +1,6 @@
-"""Embedding generation, dense retrieval, and vector storage components."""
+"""Embedding generation, dense/BM25 retrieval, and vector storage components."""
 
+from app.retrieval.bm25_index import BM25RetrievalError, BM25Retriever, tokenize_text
 from app.retrieval.dense import DenseRetrievalError, DenseRetriever, RetrievedPassage
 from app.retrieval.embedder import (
     DEFAULT_BATCH_SIZE,
@@ -23,6 +24,8 @@ from app.retrieval.vector_store import (
 
 __all__ = [
     "ALLOWED_PAYLOAD_KEYS",
+    "BM25RetrievalError",
+    "BM25Retriever",
     "ChunkMetadata",
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_DEVICE",
@@ -40,4 +43,5 @@ __all__ = [
     "SearchResult",
     "VectorStoreError",
     "chunk_id_to_point_id",
+    "tokenize_text",
 ]
