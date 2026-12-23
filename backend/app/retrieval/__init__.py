@@ -1,7 +1,13 @@
-"""Embedding generation, dense/BM25/hybrid retrieval, reranking, and vector storage."""
+"""Embedding generation, retrieval strategies, dispatcher, reranking, and vector storage."""
 
 from app.retrieval.bm25_index import BM25RetrievalError, BM25Retriever, tokenize_text
 from app.retrieval.dense import DenseRetrievalError, DenseRetriever, RetrievedPassage
+from app.retrieval.dispatcher import (
+    RetrievalDispatcher,
+    RetrievalDispatcherError,
+    RetrievalMethod,
+    UnknownRetrievalMethodError,
+)
 from app.retrieval.embedder import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_DEVICE,
@@ -64,8 +70,12 @@ __all__ = [
     "QdrantVectorStore",
     "RerankerConfigurationError",
     "RerankingError",
+    "RetrievalDispatcher",
+    "RetrievalDispatcherError",
+    "RetrievalMethod",
     "RetrievedPassage",
     "SearchResult",
+    "UnknownRetrievalMethodError",
     "VectorStoreError",
     "chunk_id_to_point_id",
     "reciprocal_rank_fusion",
