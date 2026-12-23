@@ -1,4 +1,4 @@
-"""Embedding generation, dense/BM25 retrieval, and vector storage components."""
+"""Embedding generation, dense/BM25/hybrid retrieval, and vector storage components."""
 
 from app.retrieval.bm25_index import BM25RetrievalError, BM25Retriever, tokenize_text
 from app.retrieval.dense import DenseRetrievalError, DenseRetriever, RetrievedPassage
@@ -10,6 +10,13 @@ from app.retrieval.embedder import (
     DEFAULT_QUERY_PREFIX,
     EmbeddingError,
     EmbeddingGenerator,
+)
+from app.retrieval.hybrid import (
+    DEFAULT_CANDIDATE_K,
+    DEFAULT_RRF_K,
+    HybridRetrievalError,
+    HybridRetriever,
+    reciprocal_rank_fusion,
 )
 from app.retrieval.vector_store import (
     ALLOWED_PAYLOAD_KEYS,
@@ -28,20 +35,25 @@ __all__ = [
     "BM25Retriever",
     "ChunkMetadata",
     "DEFAULT_BATCH_SIZE",
+    "DEFAULT_CANDIDATE_K",
     "DEFAULT_DEVICE",
     "DEFAULT_EMBEDDING_DIMENSION",
     "DEFAULT_MODEL_NAME",
     "DEFAULT_QUERY_PREFIX",
+    "DEFAULT_RRF_K",
     "DEFAULT_UPSERT_BATCH_SIZE",
     "DenseRetrievalError",
     "DenseRetriever",
     "EmbeddingError",
     "EmbeddingGenerator",
+    "HybridRetrievalError",
+    "HybridRetriever",
     "IncompatibleCollectionError",
     "QdrantVectorStore",
     "RetrievedPassage",
     "SearchResult",
     "VectorStoreError",
     "chunk_id_to_point_id",
+    "reciprocal_rank_fusion",
     "tokenize_text",
 ]
