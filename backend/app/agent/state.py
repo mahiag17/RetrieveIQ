@@ -1,0 +1,111 @@
+"""LangGraph state schema and initialization helpers for RetrieveIQ Phase 7 agent."""
+
+from __future__ import annotations
+
+from typing import Any, Literal, TypedDict
+
+from app.retrieval.dense import RetrievedPassage
+from app.retrieval.dispatcher import RetrievalMethod
+from app.retrieval.hybrid import DEFAULT_CANDIDATE_K
+
+DEFAULT_MAX_RETRIES = 2
+DEFAULT_AGENT_METHOD = RetrievalMethod.HYBRID_RERANK.value
+DEFAULT_AGENT_TOP_K = 5
+DEFAULT_AGENT_CANDIDATE_K = DEFAULT_CANDIDATE_K
+
+EvidenceGrade = Literal["sufficient", "insufficient"]
+
+
+def _validate_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {value!r}.")
+    return value
+
+
+def _validate_non_negative_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative integer, got {value!r}.")
+    return value
+
+
+class AgentState(TypedDict, total=False):
+    """State passed between RetrieveIQ LangGraph workflow nodes."""
+
+    original_question: str
+    current_query: str
+    doc_id: str | None
+    retrieval_method: str
+    top_k: int
+    candidate_k: int
+    retry_count: int
+    max_retries: int
+    query_history: list[str]
+
+    # Distinct evidence-tracking state fields:
+    current_passages: list[RetrievedPassage]
+    retrieved_chunk_pool: dict[str, RetrievedPassage]
+    accepted_passages: list[RetrievedPassage]
+
+    evidence_grade: EvidenceGrade
+    grade_reason: str
+
+    raw_answer: str
+    final_answer: str
+    citations: list[dict[str, Any]]
+    verification_report: dict[str, Any]
+    abstained: bool
+    node_latencies_ms: dict[str, list[float]]
+
+
+def create_initial_state(
+    question: str,
+    *,
+    doc_id: str | None = None,
+    retrieval_method: RetrievalMethod | str = DEFAULT_AGENT_METHOD,
+    top_k: int = DEFAULT_AGENT_TOP_K,
+    candidate_k: int = DEFAULT_AGENT_CANDIDATE_K,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+) -> AgentState:
+    """Validate inputs and construct initial ``AgentState`` for graph execution."""
+    if not isinstance(question, str) or not question.strip():
+        raise ValueError("question must be a non-empty string.")
+    normalized_question = question.strip()
+
+    normalized_doc_id: str | None = None
+    if doc_id is not None:
+        if not isinstance(doc_id, str) or not doc_id.strip():
+            raise ValueError("doc_id must be a non-empty string when provided.")
+        normalized_doc_id = doc_id.strip()
+
+    if isinstance(retrieval_method, RetrievalMethod):
+        method_str = retrieval_method.value
+    elif isinstance(retrieval_method, str) and retrieval_method.strip():
+        method_str = retrieval_method.strip().lower()
+    else:
+        raise ValueError(f"Invalid retrieval_method: {retrieval_method!r}.")
+
+    resolved_top_k = _validate_positive_int(top_k, "top_k")
+    resolved_candidate_k = _validate_positive_int(candidate_k, "candidate_k")
+    resolved_max_retries = _validate_non_negative_int(max_retries, "max_retries")
+
+    return {
+        "original_question": normalized_question,
+        "current_query": normalized_question,
+        "doc_id": normalized_doc_id,
+        "retrieval_method": method_str,
+        "top_k": resolved_top_k,
+        "candidate_k": resolved_candidate_k,
+        "retry_count": 0,
+        "max_retries": resolved_max_retries,
+        "query_history": [],
+        "current_passages": [],
+        "retrieved_chunk_pool": {},
+        "accepted_passages": [],
+        "grade_reason": "",
+        "raw_answer": "",
+        "final_answer": "",
+        "citations": [],
+        "verification_report": {},
+        "abstained": False,
+        "node_latencies_ms": {},
+    }

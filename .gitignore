@@ -46,3 +46,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 *.log
+
+# Local evaluation caches
+backend/data/phase7_eval_cache.json

@@ -72,19 +72,29 @@ class GeminiLLM(BaseLLM):
                 )
         return self._client
 
-    def generate_answer(
+    def generate_text(
         self,
-        question: str,
-        passages: Sequence[RetrievedPassage],
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float | None = None,
+        response_mime_type: str | None = None,
     ) -> str:
-        """Generate a passage-grounded answer using Gemini."""
-        user_prompt = build_qa_user_prompt(question, passages)
-        client = self._get_client()
+        """Generate text from Gemini using caller-supplied system and user prompts."""
+        if not isinstance(system_prompt, str) or not system_prompt.strip():
+            raise ValueError("system_prompt must be a non-empty string.")
+        if not isinstance(user_prompt, str) or not user_prompt.strip():
+            raise ValueError("user_prompt must be a non-empty string.")
 
-        config = types.GenerateContentConfig(
-            system_instruction=GROUNDED_QA_SYSTEM_PROMPT,
-            temperature=self.temperature,
-        )
+        client = self._get_client()
+        config_kwargs: dict[str, Any] = {
+            "system_instruction": system_prompt,
+            "temperature": self.temperature if temperature is None else float(temperature),
+        }
+        if response_mime_type is not None:
+            config_kwargs["response_mime_type"] = response_mime_type
+
+        config = types.GenerateContentConfig(**config_kwargs)
 
         try:
             response = client.models.generate_content(
@@ -114,3 +124,15 @@ class GeminiLLM(BaseLLM):
             raise LLMError("Gemini API returned an empty response.")
 
         return answer_text.strip()
+
+    def generate_answer(
+        self,
+        question: str,
+        passages: Sequence[RetrievedPassage],
+    ) -> str:
+        """Generate a passage-grounded answer using Gemini."""
+        user_prompt = build_qa_user_prompt(question, passages)
+        return self.generate_text(
+            system_prompt=GROUNDED_QA_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+        )
