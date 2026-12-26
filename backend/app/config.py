@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     retrieval_top_k: int = 5
     retrieval_max_top_k: int = 20
 
+    upload_dir: str = "backend/data/uploads"
+    max_upload_size_bytes: int = 50 * 1024 * 1024
+
     model_config = SettingsConfigDict(
         env_file=ENV_FILE if ENV_FILE.exists() else ".env",
         env_file_encoding="utf-8",
@@ -64,6 +67,14 @@ class Settings(BaseSettings):
     def qdrant_url(self) -> str:
         """Return the Qdrant HTTP endpoint URL."""
         return f"http://{self.qdrant_host}:{self.qdrant_port}"
+
+    @property
+    def resolved_upload_dir(self) -> Path:
+        """Return the resolved directory path used to store uploaded PDFs."""
+        path = Path(self.upload_dir)
+        if not path.is_absolute():
+            return (PROJECT_ROOT / path).resolve()
+        return path.resolve()
 
 
 @lru_cache

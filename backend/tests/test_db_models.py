@@ -88,6 +88,7 @@ class TestDatabaseSchemaAndModels(unittest.TestCase):
                 "file_path",
                 "page_count",
                 "status",
+                "error_message",
                 "created_at",
             },
             "document_chunks": {
@@ -100,7 +101,15 @@ class TestDatabaseSchemaAndModels(unittest.TestCase):
             },
             "conversations": {"id", "user_id", "title", "created_at", "updated_at"},
             "messages": {"id", "conversation_id", "role", "content", "created_at"},
-            "citations": {"id", "message_id", "chunk_id", "doc_id", "page", "created_at"},
+            "citations": {
+                "id",
+                "message_id",
+                "chunk_id",
+                "doc_id",
+                "page",
+                "citation_number",
+                "created_at",
+            },
             "evaluation_runs": {"id", "run_name", "metrics", "status", "created_at"},
         }
         for table_name, cols in expected_columns.items():
@@ -332,7 +341,7 @@ class TestAlembicConfiguration(unittest.TestCase):
     """Verify Alembic configuration, revision history, and PostgreSQL DDL output."""
 
     def test_alembic_ini_and_initial_revision_offline_sql(self) -> None:
-        """Verify Alembic has one initial head and generates all seven PostgreSQL tables."""
+        """Verify Alembic revision graph, PostgreSQL offline SQL, and SQLite upgrade/downgrade."""
         alembic_ini = BACKEND_DIR / "alembic.ini"
         self.assertTrue(alembic_ini.exists())
 
@@ -341,16 +350,64 @@ class TestAlembicConfiguration(unittest.TestCase):
 
         script_dir = ScriptDirectory.from_config(cfg)
         heads = script_dir.get_heads()
-        self.assertEqual(len(heads), 1)
+        self.assertEqual(heads, ["947a2d2f94f7"])
+        head_rev = script_dir.get_revision("947a2d2f94f7")
+        self.assertEqual(head_rev.down_revision, "e9a7a54c450e")
 
         sql_buffer = io.StringIO()
         with redirect_stdout(sql_buffer):
             alembic_command.upgrade(cfg, "head", sql=True)
-        rendered_sql = sql_buffer.getvalue()
+        rendered_upgrade = sql_buffer.getvalue()
 
         for table_name in EXPECTED_TABLES:
-            self.assertIn(f"CREATE TABLE {table_name}", rendered_sql)
-        self.assertIn("JSONB", rendered_sql)
+            self.assertIn(f"CREATE TABLE {table_name}", rendered_upgrade)
+        self.assertIn("JSONB", rendered_upgrade)
+        self.assertIn("ALTER TABLE documents ADD COLUMN error_message TEXT", rendered_upgrade)
+        self.assertIn("ALTER TABLE citations ADD COLUMN citation_number INTEGER", rendered_upgrade)
+        self.assertIn("uq_citations_message_id_citation_number", rendered_upgrade)
+
+        down_buffer = io.StringIO()
+        with redirect_stdout(down_buffer):
+            alembic_command.downgrade(cfg, "947a2d2f94f7:e9a7a54c450e", sql=True)
+        rendered_downgrade = down_buffer.getvalue()
+        self.assertIn("DROP INDEX uq_citations_message_id_citation_number", rendered_downgrade)
+        self.assertIn("ALTER TABLE citations DROP COLUMN citation_number", rendered_downgrade)
+
+    def test_alembic_upgrade_and_downgrade_on_isolated_sqlite_db(self) -> None:
+        """Verify Alembic upgrade and downgrade cleanly apply and revert Stage 2.1 and Stage 5 columns."""
+        import tempfile
+
+        alembic_ini = BACKEND_DIR / "alembic.ini"
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            sqlite_path = Path(tmp_dir) / "alembic_test.db"
+            cfg = Config(str(alembic_ini))
+            cfg.set_main_option("sqlalchemy.url", f"sqlite:///{sqlite_path}")
+
+            alembic_command.upgrade(cfg, "dd06047d6bae")
+            eng = create_db_engine(f"sqlite:///{sqlite_path}")
+            try:
+                cols_before = {col["name"] for col in inspect(eng).get_columns("documents")}
+                self.assertNotIn("error_message", cols_before)
+
+                alembic_command.upgrade(cfg, "e9a7a54c450e")
+                cols_after = {col["name"] for col in inspect(eng).get_columns("documents")}
+                self.assertIn("error_message", cols_after)
+                cit_cols_before = {col["name"] for col in inspect(eng).get_columns("citations")}
+                self.assertNotIn("citation_number", cit_cols_before)
+
+                alembic_command.upgrade(cfg, "head")
+                cit_cols_after = {col["name"] for col in inspect(eng).get_columns("citations")}
+                self.assertIn("citation_number", cit_cols_after)
+
+                alembic_command.downgrade(cfg, "e9a7a54c450e")
+                cit_cols_reverted = {col["name"] for col in inspect(eng).get_columns("citations")}
+                self.assertNotIn("citation_number", cit_cols_reverted)
+
+                alembic_command.downgrade(cfg, "dd06047d6bae")
+                cols_reverted = {col["name"] for col in inspect(eng).get_columns("documents")}
+                self.assertNotIn("error_message", cols_reverted)
+            finally:
+                eng.dispose()
 
     def test_postgres_integration_if_available(self) -> None:
         """Verify live PostgreSQL connectivity and schema when database is reachable."""

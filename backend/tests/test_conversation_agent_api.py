@@ -1,0 +1,595 @@
+"""Stage 5 tests: conversation-based LangGraph agent responses and citation persistence."""
+
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from sqlalchemy import event, select
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.orm import Session, sessionmaker
+
+BACKEND_DIR = Path(__file__).resolve().parents[1]
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+from app.agent.grader import BaseEvidenceGrader, EvidenceGradingResult, GradingError  # noqa: E402
+from app.agent.graph import DEFAULT_ABSTENTION_ANSWER  # noqa: E402
+from app.agent.rewriter import BaseQueryRewriter  # noqa: E402
+from app.api.dependencies import (  # noqa: E402
+    get_citation_verifier,
+    get_evidence_grader,
+    get_llm,
+    get_query_rewriter,
+    get_retrieval_dispatcher,
+)
+from app.citations.verifier import CitationVerifier  # noqa: E402
+from app.db.base import Base  # noqa: E402
+from app.db.models import (  # noqa: E402
+    Citation,
+    Conversation,
+    Document,
+    DocumentChunk,
+    Message,
+)
+from app.db.session import create_db_engine, get_db  # noqa: E402
+from app.llm.base import BaseLLM, LLMConfigurationError, LLMError  # noqa: E402
+from app.main import create_app  # noqa: E402
+from app.retrieval.dense import RetrievedPassage  # noqa: E402
+from app.retrieval.dispatcher import RetrievalDispatcherError  # noqa: E402
+
+
+class _FakeDispatcher:
+    def __init__(
+        self,
+        routes: Mapping[str, list[RetrievedPassage]] | None = None,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self.routes = dict(routes or {})
+        self.error = error
+        self.calls: list[dict[str, Any]] = []
+
+    def retrieve(
+        self,
+        *,
+        method: str,
+        question: str,
+        db_session: Any,
+        top_k: int = 5,
+        candidate_k: int = 20,
+        doc_id: str | None = None,
+    ) -> list[RetrievedPassage]:
+        self.calls.append(
+            {
+                "method": method,
+                "question": question,
+                "top_k": top_k,
+                "candidate_k": candidate_k,
+                "doc_id": doc_id,
+            }
+        )
+        if self.error is not None:
+            raise self.error
+        for key, items in self.routes.items():
+            if key in question:
+                return [dict(p) for p in items[:top_k]]  # type: ignore[misc]
+        return []
+
+
+class _FakeGrader(BaseEvidenceGrader):
+    def __init__(
+        self,
+        decisions: Mapping[str, tuple[str, str, list[str]]] | None = None,
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self.decisions = dict(decisions or {})
+        self.error = error
+        self.calls: list[tuple[str, list[str]]] = []
+
+    def grade(self, question: str, passages: Sequence[RetrievedPassage]) -> EvidenceGradingResult:
+        self.calls.append((question, [p["chunk_id"] for p in passages]))
+        if self.error is not None:
+            raise self.error
+        if not passages:
+            return EvidenceGradingResult(grade="insufficient", reason="Empty", relevant_chunk_ids=[])
+        first_id = passages[0]["chunk_id"]
+        if first_id in self.decisions:
+            g, reason, rel_ids = self.decisions[first_id]
+            return EvidenceGradingResult(
+                grade=g,  # type: ignore[typeddict-item]
+                reason=reason,
+                relevant_chunk_ids=rel_ids,
+            )
+        return EvidenceGradingResult(
+            grade="sufficient",
+            reason="Direct answer supported.",
+            relevant_chunk_ids=[p["chunk_id"] for p in passages],
+        )
+
+
+class _FakeRewriter(BaseQueryRewriter):
+    def __init__(self, mapping: Mapping[str, str] | None = None) -> None:
+        self.mapping = dict(mapping or {})
+        self.calls: list[str] = []
+
+    def rewrite(
+        self,
+        original_question: str,
+        current_query: str,
+        query_history: Sequence[str],
+        grade_reason: str,
+    ) -> str:
+        self.calls.append(current_query)
+        for key, target in self.mapping.items():
+            if key in current_query:
+                return target
+        return f"{current_query} detailed explanation"
+
+
+class _FakeLLM(BaseLLM):
+    def __init__(
+        self,
+        answer: str = "",
+        *,
+        error: Exception | None = None,
+    ) -> None:
+        self.answer = answer
+        self.error = error
+        self.calls: list[tuple[str, int]] = []
+
+    def generate_answer(
+        self,
+        question: str,
+        passages: Sequence[RetrievedPassage],
+    ) -> str:
+        self.calls.append((question, len(passages)))
+        if self.error is not None:
+            raise self.error
+        return self.answer
+
+
+def _seed_chunks(session: Session) -> dict[str, RetrievedPassage]:
+    doc_attn = Document(
+        user_id=None,
+        doc_id="attention_is_all_you_need",
+        title="Attention Is All You Need",
+        filename="attention.pdf",
+        file_path="backend/data/papers/attention.pdf",
+        page_count=15,
+        status="completed",
+    )
+    doc_lora = Document(
+        user_id=None,
+        doc_id="lora",
+        title="LoRA: Low-Rank Adaptation of Large Language Models",
+        filename="lora.pdf",
+        file_path="backend/data/papers/lora.pdf",
+        page_count=18,
+        status="completed",
+    )
+    session.add_all([doc_attn, doc_lora])
+    session.flush()
+
+    c1_id = "attention_is_all_you_need_p0003_c0000_1111aaaa2222"
+    c2_id = "lora_p0004_c0001_3333bbbb4444"
+    c3_id = "lora_p0006_c0002_5555cccc6666"
+
+    session.add_all(
+        [
+            DocumentChunk(
+                chunk_id=c1_id,
+                document_id=doc_attn.id,
+                doc_id="attention_is_all_you_need",
+                page=3,
+                text="Multi-head attention uses 8 parallel attention heads with d_k=64.",
+            ),
+            DocumentChunk(
+                chunk_id=c2_id,
+                document_id=doc_lora.id,
+                doc_id="lora",
+                page=4,
+                text="LoRA freezes pre-trained weights and injects trainable rank matrices.",
+            ),
+            DocumentChunk(
+                chunk_id=c3_id,
+                document_id=doc_lora.id,
+                doc_id="lora",
+                page=6,
+                text="LoRA achieves strong performance even with low rank r=4.",
+            ),
+        ]
+    )
+    session.commit()
+
+    return {
+        "attn": {
+            "chunk_id": c1_id,
+            "doc_id": "attention_is_all_you_need",
+            "document_title": "Attention Is All You Need",
+            "page": 3,
+            "text": "Multi-head attention uses 8 parallel attention heads with d_k=64.",
+            "score": 0.92,
+        },
+        "lora_intro": {
+            "chunk_id": c2_id,
+            "doc_id": "lora",
+            "document_title": "LoRA: Low-Rank Adaptation of Large Language Models",
+            "page": 4,
+            "text": "LoRA freezes pre-trained weights and injects trainable rank matrices.",
+            "score": 0.88,
+        },
+        "lora_rank": {
+            "chunk_id": c3_id,
+            "doc_id": "lora",
+            "document_title": "LoRA: Low-Rank Adaptation of Large Language Models",
+            "page": 6,
+            "text": "LoRA achieves strong performance even with low rank r=4.",
+            "score": 0.94,
+        },
+    }
+
+
+class TestConversationAgentAPI(unittest.TestCase):
+    """Verify Stage 5 agent execution, citation persistence, failures, and compatibility."""
+
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp_dir.name) / "stage5.db"
+        self.engine = create_db_engine(f"sqlite:///{self.db_path}")
+
+        @event.listens_for(self.engine, "connect")
+        def _enable_sqlite_fks(dbapi_connection, _record) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        Base.metadata.create_all(self.engine)
+        self.SessionFactory = sessionmaker(
+            bind=self.engine,
+            autocommit=False,
+            autoflush=False,
+            expire_on_commit=False,
+            class_=Session,
+        )
+        with self.SessionFactory() as db:
+            self.passages = _seed_chunks(db)
+
+    def tearDown(self) -> None:
+        self.engine.dispose()
+        self.tmp_dir.cleanup()
+
+    def _make_client(
+        self,
+        *,
+        dispatcher: Any,
+        grader: Any | None = None,
+        rewriter: Any | None = None,
+        llm: Any,
+        verifier: CitationVerifier | None = None,
+    ) -> TestClient:
+        app = create_app()
+
+        def _override_db():
+            db = self.SessionFactory()
+            try:
+                yield db
+            except Exception:
+                db.rollback()
+                raise
+            finally:
+                db.close()
+
+        app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[get_retrieval_dispatcher] = lambda: dispatcher
+        app.dependency_overrides[get_evidence_grader] = lambda: grader or _FakeGrader()
+        app.dependency_overrides[get_query_rewriter] = lambda: rewriter or _FakeRewriter()
+        app.dependency_overrides[get_llm] = lambda: llm
+        app.dependency_overrides[get_citation_verifier] = (
+            lambda: verifier or CitationVerifier()
+        )
+        return TestClient(app)
+
+    def test_successful_agent_turn_persists_messages_and_numbered_citations(self) -> None:
+        dispatcher = _FakeDispatcher(
+            {"What is LoRA?": [self.passages["lora_intro"], self.passages["lora_rank"]]}
+        )
+        llm = _FakeLLM(
+            answer="LoRA freezes pre-trained weights [1] and works well at low rank r=4 [2], ignoring [99]."
+        )
+        client = self._make_client(dispatcher=dispatcher, llm=llm)
+        convo_id = client.post("/conversations", json={"title": "LoRA Study"}).json()["id"]
+
+        resp = client.post(
+            f"/conversations/{convo_id}/messages",
+            json={"role": "user", "content": "What is LoRA?"},
+        )
+        self.assertEqual(resp.status_code, 201)
+        data = resp.json()
+
+        self.assertEqual(data["conversation_id"], convo_id)
+        self.assertEqual(data["user_message"]["role"], "user")
+        self.assertEqual(data["user_message"]["content"], "What is LoRA?")
+        self.assertEqual(data["assistant_message"]["role"], "assistant")
+        self.assertNotIn("[99]", data["assistant_message"]["content"])
+        self.assertIn("[1]", data["assistant_message"]["content"])
+        self.assertIn("[2]", data["assistant_message"]["content"])
+        self.assertFalse(data["abstained"])
+        self.assertEqual(data["retry_count"], 0)
+        self.assertEqual(data["retrieval_attempts"], 1)
+        self.assertEqual(data["evidence_grade"], "sufficient")
+        self.assertTrue(data["verification_is_valid"])
+
+        self.assertEqual(len(data["citations"]), 2)
+        self.assertEqual([c["citation_number"] for c in data["citations"]], [1, 2])
+        self.assertEqual(data["citations"][0]["chunk_id"], self.passages["lora_intro"]["chunk_id"])
+        self.assertEqual(data["citations"][0]["doc_id"], "lora")
+        self.assertEqual(data["citations"][0]["page"], 4)
+        self.assertEqual(data["citations"][1]["page"], 6)
+        self.assertEqual(
+            data["citations"][1]["document_title"],
+            "LoRA: Low-Rank Adaptation of Large Language Models",
+        )
+
+        # Verify persisted citations returned identically by GET /messages
+        hist = client.get(f"/conversations/{convo_id}/messages").json()
+        self.assertEqual(hist["total"], 2)
+        self.assertEqual([m["role"] for m in hist["items"]], ["user", "assistant"])
+        self.assertEqual([c["citation_number"] for c in hist["items"][1]["citations"]], [1, 2])
+
+        # Verify DB unique constraint blocks duplicate citation_number within same message
+        asst_id = uuid.UUID(data["assistant_message"]["id"])
+        with self.SessionFactory() as db:
+            db.add(
+                Citation(
+                    message_id=asst_id,
+                    chunk_id=self.passages["lora_intro"]["chunk_id"],
+                    doc_id="lora",
+                    page=4,
+                    citation_number=1,
+                )
+            )
+            with self.assertRaises(IntegrityError):
+                db.commit()
+            db.rollback()
+
+    def test_query_rewrite_and_retry_recovery(self) -> None:
+        p_attn = self.passages["attn"]
+        p_lora = self.passages["lora_rank"]
+
+        dispatcher = _FakeDispatcher(
+            {
+                "How small can rank r be?": [p_attn],  # irrelevant first hit
+                "LoRA optimal rank r": [p_lora],      # recovered on rewrite
+            }
+        )
+        grader = _FakeGrader(
+            {
+                p_attn["chunk_id"]: ("insufficient", "No LoRA rank details.", []),
+                p_lora["chunk_id"]: ("sufficient", "Has rank r=4.", [p_lora["chunk_id"]]),
+            }
+        )
+        rewriter = _FakeRewriter({"How small can rank r be?": "LoRA optimal rank r"})
+        llm = _FakeLLM(answer="LoRA achieves strong results at rank r=4 [1].")
+        client = self._make_client(
+            dispatcher=dispatcher, grader=grader, rewriter=rewriter, llm=llm
+        )
+        convo_id = client.post("/conversations").json()["id"]
+
+        resp = client.post(
+            f"/conversations/{convo_id}/messages",
+            json={"role": "user", "content": "How small can rank r be?"},
+        )
+        self.assertEqual(resp.status_code, 201)
+        data = resp.json()
+        self.assertEqual(data["retry_count"], 1)
+        self.assertEqual(data["retrieval_attempts"], 2)
+        self.assertEqual(len(data["citations"]), 1)
+        self.assertEqual(data["citations"][0]["chunk_id"], p_lora["chunk_id"])
+
+    def test_insufficient_evidence_abstains_cleanly_and_persists_zero_citations(self) -> None:
+        dispatcher = _FakeDispatcher({})
+        llm = _FakeLLM(answer="Should never be called")
+        client = self._make_client(dispatcher=dispatcher, llm=llm)
+        convo_id = client.post("/conversations").json()["id"]
+
+        resp = client.post(
+            f"/conversations/{convo_id}/messages",
+            json={"role": "user", "content": "What was the weather on publication day?"},
+        )
+        self.assertEqual(resp.status_code, 201)
+        data = resp.json()
+        self.assertTrue(data["abstained"])
+        self.assertEqual(data["citations"], [])
+        self.assertEqual(data["assistant_message"]["content"], DEFAULT_ABSTENTION_ANSWER)
+        self.assertEqual(llm.calls, [])
+
+    def test_unverified_uncited_answer_is_rejected_and_never_persisted(self) -> None:
+        dispatcher = _FakeDispatcher({"What is attention?": [self.passages["attn"]]})
+        # LLM omits citations entirely -> CitationVerifier(fail_on_uncited=True) flags & rejects
+        llm = _FakeLLM(answer="Attention uses 8 parallel heads without any citation.")
+        client = self._make_client(dispatcher=dispatcher, llm=llm)
+        convo_id = client.post("/conversations").json()["id"]
+
+        resp = client.post(
+            f"/conversations/{convo_id}/messages",
+            json={"role": "user", "content": "What is attention?"},
+        )
+        self.assertEqual(resp.status_code, 502)
+
+        # User message is preserved, ZERO assistant messages or citations saved!
+        hist = client.get(f"/conversations/{convo_id}/messages").json()
+        self.assertEqual(hist["total"], 1)
+        self.assertEqual(hist["items"][0]["role"], "user")
+        with self.SessionFactory() as db:
+            self.assertEqual(db.execute(select(Citation)).all(), [])
+
+    def test_conversation_history_isolation_and_bounded_context(self) -> None:
+        dispatcher = _FakeDispatcher(
+            {
+                "What is LoRA?": [self.passages["lora_intro"]],
+                "What rank did it use?": [self.passages["lora_rank"]],
+                "What is attention?": [self.passages["attn"]],
+            }
+        )
+        llm = _FakeLLM(answer="Supported fact from paper [1].")
+        client = self._make_client(dispatcher=dispatcher, llm=llm)
+
+        c_lora = client.post("/conversations", json={"title": "LoRA Thread"}).json()["id"]
+        c_attn = client.post("/conversations", json={"title": "Attention Thread"}).json()["id"]
+
+        client.post(f"/conversations/{c_attn}/messages", json={"role": "user", "content": "What is attention?"})
+        client.post(f"/conversations/{c_lora}/messages", json={"role": "user", "content": "What is LoRA?"})
+        client.post(f"/conversations/{c_lora}/messages", json={"role": "user", "content": "What rank did it use?"})
+
+        # Last call on c_lora includes c_lora history ("What is LoRA?") and NEVER c_attn ("What is attention?")
+        last_lora_query = dispatcher.calls[-1]["question"]
+        self.assertIn("What is LoRA?", last_lora_query)
+        self.assertIn("What rank did it use?", last_lora_query)
+        self.assertNotIn("What is attention?", last_lora_query)
+
+    def test_gemini_rate_limit_missing_key_and_retrieval_failures_preserve_user_message(self) -> None:
+        p_attn = self.passages["attn"]
+
+        # 1. Gemini 429 inside grader -> 503 (never masked as normal abstention!)
+        client_429 = self._make_client(
+            dispatcher=_FakeDispatcher({"Q1": [p_attn]}),
+            grader=_FakeGrader(
+                error=GradingError("Evidence grader LLM call failed: status=429")
+            ),
+            llm=_FakeLLM(),
+        )
+        cid_429 = client_429.post("/conversations").json()["id"]
+        r429 = client_429.post(
+            f"/conversations/{cid_429}/messages",
+            json={"role": "user", "content": "Q1"},
+        )
+        self.assertEqual(r429.status_code, 503)
+        self.assertNotIn("secret", r429.json()["detail"].lower())
+        self.assertEqual(client_429.get(f"/conversations/{cid_429}/messages").json()["total"], 1)
+
+        # 2. Missing GEMINI_API_KEY inside LLM -> 503
+        client_nokey = self._make_client(
+            dispatcher=_FakeDispatcher({"Q2": [p_attn]}),
+            llm=_FakeLLM(error=LLMConfigurationError("API_KEY AIzaHiddenKey")),
+        )
+        cid_nk = client_nokey.post("/conversations").json()["id"]
+        rnk = client_nokey.post(
+            f"/conversations/{cid_nk}/messages",
+            json={"role": "user", "content": "Q2"},
+        )
+        self.assertEqual(rnk.status_code, 503)
+        self.assertNotIn("AIzaHiddenKey", rnk.json()["detail"])
+        self.assertEqual(client_nokey.get(f"/conversations/{cid_nk}/messages").json()["total"], 1)
+
+        # 3. Upstream non-temporary LLMError -> 502
+        client_502 = self._make_client(
+            dispatcher=_FakeDispatcher({"Q3": [p_attn]}),
+            llm=_FakeLLM(error=LLMError("Malformed upstream payload")),
+        )
+        cid_502 = client_502.post("/conversations").json()["id"]
+        r502 = client_502.post(
+            f"/conversations/{cid_502}/messages",
+            json={"role": "user", "content": "Q3"},
+        )
+        self.assertEqual(r502.status_code, 502)
+
+        # 4. Retrieval backend outage -> 503
+        client_ret = self._make_client(
+            dispatcher=_FakeDispatcher(error=RetrievalDispatcherError("Qdrant down")),
+            llm=_FakeLLM(),
+        )
+        cid_ret = client_ret.post("/conversations").json()["id"]
+        rret = client_ret.post(
+            f"/conversations/{cid_ret}/messages",
+            json={"role": "user", "content": "Q4"},
+        )
+        self.assertEqual(rret.status_code, 503)
+
+    def test_database_rollback_on_assistant_persistence_failure_leaves_no_partial_rows(self) -> None:
+        app = create_app()
+        session = self.SessionFactory()
+
+        def _override_db():
+            try:
+                yield session
+            except Exception:
+                session.rollback()
+                raise
+
+        app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[get_retrieval_dispatcher] = lambda: _FakeDispatcher(
+            {"What is attention?": [self.passages["attn"]]}
+        )
+        app.dependency_overrides[get_evidence_grader] = lambda: _FakeGrader()
+        app.dependency_overrides[get_query_rewriter] = lambda: _FakeRewriter()
+        app.dependency_overrides[get_llm] = lambda: _FakeLLM("Uses 8 attention heads [1].")
+        app.dependency_overrides[get_citation_verifier] = lambda: CitationVerifier()
+        client = TestClient(app)
+
+        try:
+            convo_id = client.post("/conversations").json()["id"]
+            orig_commit = session.commit
+            commit_count = {"n": 0}
+
+            def fail_assistant_commit() -> None:
+                commit_count["n"] += 1
+                # Commit 1 saves user message; commit 2 saves assistant + citations -> fail commit 2!
+                if commit_count["n"] == 2:
+                    raise OperationalError("stmt", {}, Exception("simulated disk error"))
+                orig_commit()
+
+            with patch.object(session, "commit", side_effect=fail_assistant_commit):
+                resp = client.post(
+                    f"/conversations/{convo_id}/messages",
+                    json={"role": "user", "content": "What is attention?"},
+                )
+                self.assertEqual(resp.status_code, 503)
+        finally:
+            session.close()
+
+        # Verify ONLY user message exists (no assistant message, no partial citations)
+        with self.SessionFactory() as verify_db:
+            msgs = (
+                verify_db.execute(
+                    select(Message).where(Message.conversation_id == uuid.UUID(convo_id))
+                )
+                .scalars()
+                .all()
+            )
+            self.assertEqual(len(msgs), 1)
+            self.assertEqual(msgs[0].role, "user")
+            self.assertEqual(verify_db.execute(select(Citation)).all(), [])
+
+    def test_missing_conversation_and_invalid_inputs_and_chat_compat(self) -> None:
+        client = self._make_client(dispatcher=_FakeDispatcher(), llm=_FakeLLM())
+        self.assertEqual(client.get("/health").status_code, 200)
+        self.assertEqual(
+            client.post(
+                f"/conversations/{uuid.uuid4()}/messages",
+                json={"role": "user", "content": "Hi"},
+            ).status_code,
+            404,
+        )
+        cid = client.post("/conversations").json()["id"]
+        for bad in (
+            {"role": "assistant", "content": "Spoof"},
+            {"role": "user", "content": "   "},
+            {"role": "user", "content": "Valid", "top_k": True},
+            {"role": "user", "content": "Valid", "max_retries": 5},
+        ):
+            self.assertEqual(
+                client.post(f"/conversations/{cid}/messages", json=bad).status_code,
+                422,
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()

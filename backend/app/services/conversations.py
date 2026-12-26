@@ -1,0 +1,851 @@
+"""Conversation and message history service with guest-user ownership scoping."""
+
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import Session, selectinload
+
+from app.agent.grader import BaseEvidenceGrader, EvidenceGradingResult
+from app.agent.graph import create_agent_workflow
+from app.agent.rewriter import BaseQueryRewriter
+from app.agent.state import (
+    DEFAULT_AGENT_CANDIDATE_K,
+    DEFAULT_AGENT_TOP_K,
+    DEFAULT_MAX_RETRIES,
+    create_initial_state,
+)
+from app.citations.verifier import CitationVerificationError, CitationVerifier
+from app.db.models import Citation, Conversation, DocumentChunk, Message, User
+from app.llm.base import BaseLLM, LLMConfigurationError, LLMError
+from app.retrieval.dense import RetrievedPassage
+from app.retrieval.dispatcher import RetrievalDispatcher, RetrievalDispatcherError, RetrievalMethod
+
+logger = logging.getLogger(__name__)
+
+GUEST_USER_EMAIL = "guest@retrieveiq.local"
+GUEST_USER_PASSWORD_HASH = "!disabled-guest-account!"
+DEFAULT_CONVERSATION_TITLE = "New Conversation"
+DEFAULT_HISTORY_WINDOW = 4
+DEFAULT_HISTORY_MSG_MAX_CHARS = 400
+_RATE_LIMIT_OR_TEMP_RE = re.compile(
+    r"(\b(?:429|502|503|504)\b|resource_exhausted|rate[_\s-]*limit|quota|"
+    r"too many requests|service unavailable|unavailable|timed out|timeout)",
+    re.IGNORECASE,
+)
+
+
+ALLOWED_MESSAGE_ROLES = frozenset({"user", "assistant", "system"})
+
+
+class ConversationServiceError(RuntimeError):
+    """Base exception for conversation and message management errors."""
+
+
+class ConversationNotFoundError(ConversationServiceError):
+    """Raised when a conversation is missing or not owned by the active user."""
+
+
+class MessageNotFoundError(ConversationServiceError):
+    """Raised when a message is missing or belongs to a different conversation."""
+
+
+class InvalidMessageRoleError(ConversationServiceError, ValueError):
+    """Raised when a message role is outside supported model values."""
+
+
+class ConversationDatabaseError(ConversationServiceError):
+    """Raised when a PostgreSQL transaction fails cleanly after rollback."""
+
+
+class AgentConfigurationError(ConversationServiceError):
+    """Raised when Gemini/agent configuration (e.g. API key) is missing."""
+
+
+class AgentRetrievalError(ConversationServiceError):
+    """Raised when the retrieval backend fails during agent execution."""
+
+
+class AgentProviderTemporaryError(ConversationServiceError):
+    """Raised on temporary LLM rate-limit (429), 503, or timeout failures."""
+
+
+class AgentProviderError(ConversationServiceError):
+    """Raised on non-temporary upstream LLM provider failures."""
+
+
+class CitationVerificationFailedError(ConversationServiceError):
+    """Raised when citation verification rejects the generated assistant answer."""
+
+
+def _normalize_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _next_monotonic_message_timestamp(db: Session, conversation_id: uuid.UUID) -> datetime:
+    """Ensure sequential API messages receive strictly increasing timestamps."""
+    now = datetime.now(timezone.utc)
+    latest = db.execute(
+        select(func.max(Message.created_at)).where(
+            Message.conversation_id == conversation_id
+        )
+    ).scalar_one_or_none()
+    if latest is None:
+        return now
+    latest_utc = _normalize_utc(latest)
+    if now <= latest_utc:
+        return latest_utc + timedelta(microseconds=1)
+    return now
+
+
+def get_or_create_guest_user(
+    db: Session,
+    *,
+    email: str = GUEST_USER_EMAIL,
+) -> User:
+    """Return the persistent guest User row, creating it safely on first use."""
+    try:
+        existing = db.execute(
+            select(User).where(User.email == email)
+        ).scalar_one_or_none()
+        if existing is not None:
+            return existing
+
+        guest = User(
+            email=email,
+            password_hash=GUEST_USER_PASSWORD_HASH,
+        )
+        db.add(guest)
+        db.commit()
+        db.refresh(guest)
+        return guest
+    except IntegrityError:
+        db.rollback()
+        try:
+            existing_after_race = db.execute(
+                select(User).where(User.email == email)
+            ).scalar_one_or_none()
+        except SQLAlchemyError as exc:
+            raise ConversationDatabaseError(
+                f"Failed to resolve guest user record: {exc}"
+            ) from exc
+        if existing_after_race is not None:
+            return existing_after_race
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise ConversationDatabaseError(
+            f"Failed to resolve guest user record: {exc}"
+        ) from exc
+
+
+def _get_owned_conversation(
+    db: Session,
+    *,
+    conversation_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> Conversation:
+    convo = db.execute(
+        select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.user_id == user_id,
+        )
+    ).scalar_one_or_none()
+    if convo is None:
+        raise ConversationNotFoundError(
+            f"Conversation '{conversation_id}' was not found."
+        )
+    return convo
+
+
+def create_conversation(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    title: str | None = None,
+) -> dict[str, Any]:
+    """Create and persist a new conversation owned by ``user_id``."""
+    resolved_title = (
+        title.strip()[:255]
+        if isinstance(title, str) and title.strip()
+        else DEFAULT_CONVERSATION_TITLE
+    )
+    now = datetime.now(timezone.utc)
+    conversation = Conversation(
+        user_id=user_id,
+        title=resolved_title,
+        created_at=now,
+        updated_at=now,
+    )
+    try:
+        db.add(conversation)
+        db.commit()
+        db.refresh(conversation)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise ConversationDatabaseError(
+            f"Failed to create conversation: {exc}"
+        ) from exc
+
+    return {
+        "id": conversation.id,
+        "user_id": conversation.user_id,
+        "title": conversation.title,
+        "message_count": 0,
+        "created_at": conversation.created_at,
+        "updated_at": conversation.updated_at,
+    }
+
+
+def list_conversations(
+    db: Session,
+    *,
+    user_id: uuid.UUID,
+    limit: int = 20,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return paginated conversations owned by ``user_id`` with message counts."""
+    try:
+        total = int(
+            db.execute(
+                select(func.count(Conversation.id)).where(Conversation.user_id == user_id)
+            ).scalar_one()
+        )
+
+        rows = db.execute(
+            select(
+                Conversation,
+                func.count(Message.id).label("message_count"),
+            )
+            .outerjoin(Message, Conversation.id == Message.conversation_id)
+            .where(Conversation.user_id == user_id)
+            .group_by(Conversation.id)
+            .order_by(
+                Conversation.updated_at.desc(),
+                Conversation.created_at.desc(),
+                Conversation.id.asc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        ).all()
+    except SQLAlchemyError as exc:
+        raise ConversationDatabaseError(
+            f"Failed to list conversations: {exc}"
+        ) from exc
+
+    items = [
+        {
+            "id": convo.id,
+            "user_id": convo.user_id,
+            "title": convo.title,
+            "message_count": int(msg_count or 0),
+            "created_at": convo.created_at,
+            "updated_at": convo.updated_at,
+        }
+        for convo, msg_count in rows
+    ]
+    return items, total
+
+
+def get_conversation_details(
+    db: Session,
+    *,
+    conversation_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Return single conversation metadata and message count scoped to ``user_id``."""
+    try:
+        row = db.execute(
+            select(
+                Conversation,
+                func.count(Message.id).label("message_count"),
+            )
+            .outerjoin(Message, Conversation.id == Message.conversation_id)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+            )
+            .group_by(Conversation.id)
+        ).one_or_none()
+    except SQLAlchemyError as exc:
+        raise ConversationDatabaseError(
+            f"Failed to retrieve conversation '{conversation_id}': {exc}"
+        ) from exc
+
+    if row is None:
+        raise ConversationNotFoundError(
+            f"Conversation '{conversation_id}' was not found."
+        )
+
+    convo, msg_count = row
+    return {
+        "id": convo.id,
+        "user_id": convo.user_id,
+        "title": convo.title,
+        "message_count": int(msg_count or 0),
+        "created_at": convo.created_at,
+        "updated_at": convo.updated_at,
+    }
+
+
+def delete_conversation(
+    db: Session,
+    *,
+    conversation_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Delete an owned conversation and cascade messages and citations."""
+    convo = _get_owned_conversation(
+        db,
+        conversation_id=conversation_id,
+        user_id=user_id,
+    )
+    msg_count = int(
+        db.execute(
+            select(func.count(Message.id)).where(
+                Message.conversation_id == conversation_id
+            )
+        ).scalar_one()
+    )
+    try:
+        db.delete(convo)
+        db.commit()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise ConversationDatabaseError(
+            f"Failed to delete conversation '{conversation_id}': {exc}"
+        ) from exc
+
+    return {
+        "id": conversation_id,
+        "deleted": True,
+        "messages_deleted": msg_count,
+    }
+
+
+def _serialize_message(message: Message) -> dict[str, Any]:
+    ordered_citations = sorted(
+        message.citations,
+        key=lambda c: (
+            c.citation_number is None,
+            int(c.citation_number) if c.citation_number is not None else 0,
+            _normalize_utc(c.created_at),
+            str(c.id),
+        ),
+    )
+    citations_payload: list[dict[str, Any]] = []
+    for cit in ordered_citations:
+        document_title = cit.doc_id
+        if cit.chunk is not None and cit.chunk.document is not None:
+            document_title = cit.chunk.document.title
+        citations_payload.append(
+            {
+                "id": cit.id,
+                "citation_number": cit.citation_number,
+                "chunk_id": cit.chunk_id,
+                "doc_id": cit.doc_id,
+                "document_title": document_title,
+                "page": int(cit.page),
+                "created_at": cit.created_at,
+            }
+        )
+
+    return {
+        "id": message.id,
+        "conversation_id": message.conversation_id,
+        "role": message.role,
+        "content": message.content,
+        "citations": citations_payload,
+        "created_at": message.created_at,
+    }
+
+
+def list_conversation_messages(
+    db: Session,
+    *,
+    conversation_id: uuid.UUID,
+    user_id: uuid.UUID,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Return chronological paginated message history for an owned conversation."""
+    try:
+        _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
+
+        total = int(
+            db.execute(
+                select(func.count(Message.id)).where(
+                    Message.conversation_id == conversation_id
+                )
+            ).scalar_one()
+        )
+
+        messages = (
+            db.execute(
+                select(Message)
+                .options(
+                    selectinload(Message.citations)
+                    .selectinload(Citation.chunk)
+                    .selectinload(DocumentChunk.document)
+                )
+                .where(Message.conversation_id == conversation_id)
+                .order_by(Message.created_at.asc(), Message.id.asc())
+                .limit(limit)
+                .offset(offset)
+            )
+            .scalars()
+            .all()
+        )
+    except ConversationNotFoundError:
+        raise
+    except SQLAlchemyError as exc:
+        raise ConversationDatabaseError(
+            f"Failed to list messages for conversation '{conversation_id}': {exc}"
+        ) from exc
+    return [_serialize_message(m) for m in messages], total
+
+
+def get_conversation_message(
+    db: Session,
+    *,
+    conversation_id: uuid.UUID,
+    message_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> dict[str, Any]:
+    """Fetch a single message strictly verifying both user and conversation ownership."""
+    try:
+        _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
+
+        message = (
+            db.execute(
+                select(Message)
+                .options(
+                    selectinload(Message.citations)
+                    .selectinload(Citation.chunk)
+                    .selectinload(DocumentChunk.document)
+                )
+                .where(
+                    Message.id == message_id,
+                    Message.conversation_id == conversation_id,
+                )
+            )
+            .scalars()
+            .one_or_none()
+        )
+    except ConversationNotFoundError:
+        raise
+    except SQLAlchemyError as exc:
+        raise ConversationDatabaseError(
+            f"Failed to retrieve message '{message_id}': {exc}"
+        ) from exc
+    if message is None:
+        raise MessageNotFoundError(
+            f"Message '{message_id}' was not found in conversation '{conversation_id}'."
+        )
+    return _serialize_message(message)
+
+
+def create_user_message(
+    db: Session,
+    *,
+    conversation_id: uuid.UUID,
+    user_id: uuid.UUID,
+    role: str,
+    content: str,
+) -> dict[str, Any]:
+    """Persist a validated user message without generating assistant responses."""
+    normalized_role = role.strip().lower() if isinstance(role, str) else ""
+    if normalized_role not in ALLOWED_MESSAGE_ROLES:
+        raise InvalidMessageRoleError(
+            f"Unsupported message role {role!r}. Allowed values: {sorted(ALLOWED_MESSAGE_ROLES)}."
+        )
+    if normalized_role != "user":
+        raise InvalidMessageRoleError(
+            "Stage 4 message creation accepts role='user' only."
+        )
+
+    convo = _get_owned_conversation(
+        db,
+        conversation_id=conversation_id,
+        user_id=user_id,
+    )
+    msg_ts = _next_monotonic_message_timestamp(db, conversation_id)
+    message = Message(
+        conversation_id=convo.id,
+        role=normalized_role,
+        content=content,
+        created_at=msg_ts,
+    )
+    try:
+        db.add(message)
+        convo.updated_at = msg_ts
+        db.commit()
+        db.refresh(message)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise ConversationDatabaseError(
+            f"Failed to persist message in conversation '{conversation_id}': {exc}"
+        ) from exc
+
+    return {
+        "id": message.id,
+        "conversation_id": message.conversation_id,
+        "role": message.role,
+        "content": message.content,
+        "citations": [],
+        "created_at": message.created_at,
+    }
+
+
+def format_agent_question_with_history(
+    current_question: str,
+    recent_messages: Sequence[Message],
+    *,
+    max_turns: int = DEFAULT_HISTORY_WINDOW,
+    max_chars_per_message: int = DEFAULT_HISTORY_MSG_MAX_CHARS,
+) -> str:
+    """Format bounded same-conversation history context for follow-up understanding."""
+    cleaned_question = current_question.strip()
+    if not recent_messages or max_turns <= 0:
+        return cleaned_question
+
+    tail = list(recent_messages[-max_turns:])
+    lines: list[str] = ["Recent conversation history:"]
+    for msg in tail:
+        snippet = " ".join(msg.content.split())
+        if len(snippet) > max_chars_per_message:
+            snippet = snippet[: max_chars_per_message - 3] + "..."
+        lines.append(f"{msg.role.capitalize()}: {snippet}")
+
+    lines.append("")
+    lines.append(f"Current question: {cleaned_question}")
+    return "\n".join(lines)
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return chain
+
+
+def _classify_provider_error(exc: Exception) -> ConversationServiceError | None:
+    """Map LLM/provider exceptions (if present in chain) to safe service errors."""
+    chain = _iter_exception_chain(exc)
+    for item in chain:
+        if isinstance(item, LLMConfigurationError):
+            return AgentConfigurationError(
+                "LLM service is not configured. Set GEMINI_API_KEY in the environment."
+            )
+    is_llm_chain = any(
+        isinstance(item, LLMError) or "llm call failed" in str(item).lower()
+        for item in chain
+    )
+    if not is_llm_chain:
+        return None
+    for item in chain:
+        if isinstance(item, TimeoutError) or _RATE_LIMIT_OR_TEMP_RE.search(str(item)):
+            return AgentProviderTemporaryError(
+                "Language model service is temporarily busy or unavailable; please retry shortly."
+            )
+    return AgentProviderError("Failed to generate a response from the language model.")
+
+
+class _StageErrorRecorder:
+    def __init__(self) -> None:
+        self.provider_error: ConversationServiceError | None = None
+
+    def capture(self, exc: Exception) -> None:
+        mapped = _classify_provider_error(exc)
+        if mapped is not None:
+            self.provider_error = mapped
+
+
+class _TrackingGrader(BaseEvidenceGrader):
+    def __init__(self, inner: BaseEvidenceGrader, recorder: _StageErrorRecorder) -> None:
+        self._inner = inner
+        self._recorder = recorder
+
+    def grade(
+        self,
+        question: str,
+        passages: Sequence[RetrievedPassage],
+    ) -> EvidenceGradingResult:
+        try:
+            return self._inner.grade(question, passages)
+        except Exception as exc:
+            self._recorder.capture(exc)
+            raise
+
+
+class _TrackingRewriter(BaseQueryRewriter):
+    def __init__(self, inner: BaseQueryRewriter, recorder: _StageErrorRecorder) -> None:
+        self._inner = inner
+        self._recorder = recorder
+
+    def rewrite(
+        self,
+        original_question: str,
+        current_query: str,
+        query_history: Sequence[str],
+        grade_reason: str,
+    ) -> str:
+        try:
+            return self._inner.rewrite(
+                original_question, current_query, query_history, grade_reason
+            )
+        except Exception as exc:
+            self._recorder.capture(exc)
+            raise
+
+
+class _TrackingLLM(BaseLLM):
+    def __init__(self, inner: BaseLLM, recorder: _StageErrorRecorder) -> None:
+        self._inner = inner
+        self._recorder = recorder
+
+    def generate_answer(
+        self,
+        question: str,
+        passages: Sequence[RetrievedPassage],
+    ) -> str:
+        try:
+            return self._inner.generate_answer(question, passages)
+        except Exception as exc:
+            self._recorder.capture(exc)
+            raise
+
+
+def generate_conversation_turn(
+    db: Session,
+    *,
+    conversation_id: uuid.UUID,
+    user_id: uuid.UUID,
+    role: str,
+    content: str,
+    dispatcher: RetrievalDispatcher | Any,
+    grader: BaseEvidenceGrader,
+    rewriter: BaseQueryRewriter,
+    llm: BaseLLM,
+    verifier: CitationVerifier,
+    top_k: int | None = None,
+    candidate_k: int | None = None,
+    doc_id: str | None = None,
+    max_retries: int | None = None,
+    history_window: int = DEFAULT_HISTORY_WINDOW,
+) -> dict[str, Any]:
+    """Persist user message, run Phase 7 LangGraph agent, verify & persist reply/citations.
+
+    Failure policy:
+    - The validated user message is committed first so the user's question is preserved.
+    - Retrieval, Gemini/rate-limit, or citation verification failures abort before
+      writing any assistant message or citations (no partial assistant state).
+    - Assistant message + verified citations are written in a single atomic transaction.
+    """
+    # 1. Verify ownership and fetch bounded same-conversation history BEFORE persisting turn.
+    _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
+    prior_messages = (
+        db.execute(
+            select(Message)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(max(0, int(history_window)))
+        )
+        .scalars()
+        .all()
+    )
+    prior_chronological = list(reversed(prior_messages))
+
+    # 2. Persist and commit user message first.
+    user_msg_dict = create_user_message(
+        db,
+        conversation_id=conversation_id,
+        user_id=user_id,
+        role=role,
+        content=content,
+    )
+
+    # 3. Run Phase 7 LangGraph workflow with bounded same-thread context.
+    contextual_question = format_agent_question_with_history(
+        content,
+        prior_chronological,
+        max_turns=history_window,
+    )
+    resolved_top_k = DEFAULT_AGENT_TOP_K if top_k is None else top_k
+    resolved_candidate_k = DEFAULT_AGENT_CANDIDATE_K if candidate_k is None else candidate_k
+    resolved_max_retries = DEFAULT_MAX_RETRIES if max_retries is None else max_retries
+
+    recorder = _StageErrorRecorder()
+    workflow = create_agent_workflow(
+        dispatcher=dispatcher,
+        grader=_TrackingGrader(grader, recorder),
+        rewriter=_TrackingRewriter(rewriter, recorder),
+        llm=_TrackingLLM(llm, recorder),
+        verifier=verifier,
+    )
+
+    try:
+        final_state = workflow.invoke(
+            create_initial_state(
+                contextual_question,
+                doc_id=doc_id,
+                retrieval_method=RetrievalMethod.HYBRID_RERANK.value,
+                top_k=resolved_top_k,
+                candidate_k=resolved_candidate_k,
+                max_retries=resolved_max_retries,
+            ),
+            config={"configurable": {"db_session": db}},
+        )
+    except RetrievalDispatcherError as exc:
+        logger.error("Retrieval failure during conversation turn '%s': %s", conversation_id, exc)
+        raise AgentRetrievalError(
+            "Retrieval backend is temporarily unavailable."
+        ) from exc
+    except CitationVerificationError as exc:
+        logger.error("Citation verification failure during turn '%s': %s", conversation_id, exc)
+        raise CitationVerificationFailedError(
+            "Generated response failed citation verification."
+        ) from exc
+    except Exception as exc:
+        if recorder.provider_error is not None:
+            raise recorder.provider_error from exc
+        mapped = _classify_provider_error(exc)
+        if mapped is not None:
+            raise mapped from exc
+        logger.exception("Unexpected agent error during turn '%s': %s", conversation_id, exc)
+        raise AgentProviderError("Failed to process conversation message.") from exc
+
+    # Fail loudly on caught provider errors inside grade/rewrite nodes instead of masking as abstention.
+    if recorder.provider_error is not None:
+        raise recorder.provider_error
+
+    ver_report = dict(final_state.get("verification_report") or {})
+    provenance_valid = bool(ver_report.get("provenance_valid", True))
+    abstained_by_verifier = bool(ver_report.get("abstained_by_verifier", False))
+    verification_is_valid = bool(ver_report.get("is_valid", True))
+    if abstained_by_verifier or not provenance_valid or not verification_is_valid:
+        raise CitationVerificationFailedError(
+            "Generated response failed strict citation verification and was not saved."
+        )
+
+    final_answer = str(final_state.get("final_answer") or "").strip()
+    if not final_answer:
+        raise CitationVerificationFailedError(
+            "Agent returned an empty final answer."
+        )
+
+    pool = dict(final_state.get("retrieved_chunk_pool") or {})
+    raw_citations = list(final_state.get("citations") or [])
+    seen_nums: set[int] = set()
+    validated_citations: list[dict[str, Any]] = []
+    for cit in raw_citations:
+        cit_num = cit.get("citation_number")
+        chunk_id = cit.get("chunk_id")
+        if (
+            isinstance(cit_num, bool)
+            or not isinstance(cit_num, int)
+            or cit_num < 1
+            or cit_num in seen_nums
+            or not isinstance(chunk_id, str)
+            or chunk_id not in pool
+        ):
+            raise CitationVerificationFailedError(
+                "Citation payload failed provenance invariants before persistence."
+            )
+        pool_entry = pool[chunk_id]
+        if cit.get("doc_id") != pool_entry["doc_id"] or int(cit.get("page", -1)) != int(pool_entry["page"]):
+            raise CitationVerificationFailedError(
+                "Citation metadata mismatched retrieved chunk before persistence."
+            )
+        seen_nums.add(cit_num)
+        validated_citations.append(
+            {
+                "citation_number": cit_num,
+                "chunk_id": chunk_id,
+                "doc_id": pool_entry["doc_id"],
+                "document_title": pool_entry["document_title"],
+                "page": int(pool_entry["page"]),
+            }
+        )
+
+    # 4. Atomically persist assistant message + verified citations.
+    convo = _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
+    assistant_ts = _next_monotonic_message_timestamp(db, conversation_id)
+    assistant_msg = Message(
+        conversation_id=convo.id,
+        role="assistant",
+        content=final_answer,
+        created_at=assistant_ts,
+    )
+    persisted_citations: list[Citation] = []
+    title_by_chunk = {item["chunk_id"]: item["document_title"] for item in validated_citations}
+    try:
+        db.add(assistant_msg)
+        db.flush()
+        for item in validated_citations:
+            cit_row = Citation(
+                message_id=assistant_msg.id,
+                chunk_id=item["chunk_id"],
+                doc_id=item["doc_id"],
+                page=item["page"],
+                citation_number=item["citation_number"],
+                created_at=assistant_ts,
+            )
+            db.add(cit_row)
+            persisted_citations.append(cit_row)
+        convo.updated_at = assistant_ts
+        db.commit()
+        db.refresh(assistant_msg)
+        for cit_row in persisted_citations:
+            db.refresh(cit_row)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise ConversationDatabaseError(
+            f"Failed to persist assistant response and citations: {exc}"
+        ) from exc
+
+    serialized_citations = [
+        {
+            "id": cit_row.id,
+            "citation_number": cit_row.citation_number,
+            "chunk_id": cit_row.chunk_id,
+            "doc_id": cit_row.doc_id,
+            "document_title": title_by_chunk.get(cit_row.chunk_id, cit_row.doc_id),
+            "page": int(cit_row.page),
+            "created_at": cit_row.created_at,
+        }
+        for cit_row in persisted_citations
+    ]
+    assistant_msg_dict = {
+        "id": assistant_msg.id,
+        "conversation_id": assistant_msg.conversation_id,
+        "role": assistant_msg.role,
+        "content": assistant_msg.content,
+        "citations": serialized_citations,
+        "created_at": assistant_msg.created_at,
+    }
+
+    return {
+        "conversation_id": convo.id,
+        "user_message": user_msg_dict,
+        "assistant_message": assistant_msg_dict,
+        "citations": serialized_citations,
+        "abstained": bool(final_state.get("abstained", False)),
+        "retrieval_attempts": len(final_state.get("query_history") or []),
+        "retry_count": int(final_state.get("retry_count", 0)),
+        "evidence_grade": final_state.get("evidence_grade"),
+        "verification_is_valid": verification_is_valid,
+    }

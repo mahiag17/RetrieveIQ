@@ -94,6 +94,7 @@ class Document(Base):
         server_default="pending",
         index=True,
     )
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
@@ -228,7 +229,17 @@ class Citation(Base):
     __tablename__ = "citations"
     __table_args__ = (
         CheckConstraint("page >= 1", name="page_positive"),
+        CheckConstraint(
+            "citation_number IS NULL OR citation_number >= 1",
+            name="citation_number_positive",
+        ),
         Index("ix_citations_doc_id_page", "doc_id", "page"),
+        Index(
+            "uq_citations_message_id_citation_number",
+            "message_id",
+            "citation_number",
+            unique=True,
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -250,6 +261,7 @@ class Citation(Base):
     )
     doc_id: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     page: Mapped[int] = mapped_column(Integer, nullable=False)
+    citation_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

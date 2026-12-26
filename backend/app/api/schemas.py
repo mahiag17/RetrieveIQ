@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel, Field, field_validator
+from datetime import datetime
+from typing import Any, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.config import get_settings
+
+
+class ErrorResponse(BaseModel):
+    """Standard JSON error payload returned by RetrieveIQ HTTP endpoints."""
+
+    detail: str
 
 
 class ChatRequest(BaseModel):
@@ -81,3 +91,372 @@ class ChatResponse(BaseModel):
     answer: str
     citations: list[CitationResponse]
     retrieved_passages: int = Field(..., ge=0)
+
+
+class DocumentUploadResponse(BaseModel):
+    """Accepted upload response returned by POST /documents (HTTP 202)."""
+
+    doc_id: str
+    title: str
+    filename: str
+    page_count: int = Field(..., ge=1)
+    status: str
+    message: str
+    created_at: datetime
+
+
+class DocumentSummaryResponse(BaseModel):
+    """Compact document item returned in paginated GET /documents results."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    doc_id: str
+    title: str
+    filename: str
+    page_count: int = Field(..., ge=1)
+    status: str
+    chunk_count: int = Field(..., ge=0)
+    created_at: datetime
+
+
+class DocumentListResponse(BaseModel):
+    """Paginated list of documents returned by GET /documents."""
+
+    items: list[DocumentSummaryResponse]
+    total: int = Field(..., ge=0)
+    limit: int = Field(..., ge=1)
+    offset: int = Field(..., ge=0)
+
+
+class DocumentDetailResponse(BaseModel):
+    """Full document metadata returned by GET /documents/{doc_id}."""
+
+    doc_id: str
+    title: str
+    filename: str
+    file_path: str
+    page_count: int = Field(..., ge=1)
+    status: str
+    chunk_count: int = Field(..., ge=0)
+    error_message: str | None = None
+    created_at: datetime
+
+
+class DocumentStatusResponse(BaseModel):
+    """Processing status payload returned by GET /documents/{doc_id}/status."""
+
+    doc_id: str
+    status: str
+    page_count: int = Field(..., ge=1)
+    chunk_count: int = Field(..., ge=0)
+    error_message: str | None = None
+    created_at: datetime
+
+
+class DocumentDeleteResponse(BaseModel):
+    """Coordinated deletion summary returned by DELETE /documents/{doc_id}."""
+
+    doc_id: str
+    deleted: bool
+    chunks_deleted: int = Field(..., ge=0)
+    vectors_deleted: bool
+    file_deleted: bool
+
+
+class ConversationCreateRequest(BaseModel):
+    """Request payload for POST /conversations."""
+
+    title: str | None = Field(
+        default=None,
+        max_length=255,
+        description="Optional conversation title (defaults to 'New Conversation').",
+    )
+
+    @field_validator("title")
+    @classmethod
+    def _validate_title_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("title must not be empty or whitespace-only when provided.")
+        return stripped
+
+
+class ConversationResponse(BaseModel):
+    """Conversation metadata returned by conversation create/get/list endpoints."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    user_id: UUID
+    title: str
+    message_count: int = Field(..., ge=0)
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationListResponse(BaseModel):
+    """Paginated list of user conversations returned by GET /conversations."""
+
+    items: list[ConversationResponse]
+    total: int = Field(..., ge=0)
+    limit: int = Field(..., ge=1)
+    offset: int = Field(..., ge=0)
+
+
+class ConversationDeleteResponse(BaseModel):
+    """Deletion summary returned by DELETE /conversations/{conversation_id}."""
+
+    id: UUID
+    deleted: bool
+    messages_deleted: int = Field(..., ge=0)
+
+
+class MessageCitationResponse(BaseModel):
+    """Persisted citation provenance attached to a historical message."""
+
+    id: UUID
+    citation_number: int | None = Field(default=None, ge=1)
+    chunk_id: str
+    doc_id: str
+    document_title: str
+    page: int = Field(..., ge=1)
+    created_at: datetime
+
+
+class MessageCreateRequest(BaseModel):
+    """Request payload for submitting a user message in a conversation."""
+
+    role: Literal["user"] = Field(
+        default="user",
+        description="Message role (clients may submit 'user' messages only).",
+    )
+    content: str = Field(
+        ...,
+        min_length=1,
+        max_length=20000,
+        description="Non-empty user question or follow-up message.",
+    )
+    top_k: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional final retrieval passage count for the agent.",
+    )
+    candidate_k: int | None = Field(
+        default=None,
+        ge=1,
+        le=50,
+        description="Optional hybrid candidate pool size prior to reranking.",
+    )
+    doc_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="Optional document identifier filter.",
+    )
+    max_retries: int | None = Field(
+        default=None,
+        ge=0,
+        le=2,
+        description="Optional query rewrite retry cap (0–2).",
+    )
+
+    @field_validator("content")
+    @classmethod
+    def _validate_content_not_blank(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("content must not be empty or whitespace-only.")
+        return stripped
+
+    @field_validator("top_k", "candidate_k", "max_retries", mode="before")
+    @classmethod
+    def _reject_bool_ints(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Numeric retrieval parameter must be an integer, not a boolean.")
+        return value
+
+    @field_validator("top_k")
+    @classmethod
+    def _validate_msg_top_k_upper_bound(cls, value: int | None) -> int | None:
+        if value is None:
+            return None
+        max_top_k = get_settings().retrieval_max_top_k
+        if value > max_top_k:
+            raise ValueError(f"top_k must not exceed {max_top_k}.")
+        return value
+
+    @field_validator("doc_id")
+    @classmethod
+    def _validate_msg_doc_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("doc_id must not be empty when provided.")
+        return stripped
+
+
+class MessageResponse(BaseModel):
+    """Serialized conversation message with any persisted citations."""
+
+    id: UUID
+    conversation_id: UUID
+    role: Literal["user", "assistant", "system"]
+    content: str
+    citations: list[MessageCitationResponse] = Field(default_factory=list)
+    created_at: datetime
+
+
+class MessageListResponse(BaseModel):
+    """Chronological paginated message history for a conversation."""
+
+    conversation_id: UUID
+    items: list[MessageResponse]
+    total: int = Field(..., ge=0)
+    limit: int = Field(..., ge=1)
+    offset: int = Field(..., ge=0)
+
+
+class ConversationTurnResponse(BaseModel):
+    """Agent-generated turn response containing user & assistant messages and citations."""
+
+    conversation_id: UUID
+    user_message: MessageResponse
+    assistant_message: MessageResponse
+    citations: list[MessageCitationResponse] = Field(default_factory=list)
+    abstained: bool
+    retrieval_attempts: int = Field(..., ge=0)
+    retry_count: int = Field(..., ge=0)
+    evidence_grade: str | None = None
+    verification_is_valid: bool
+
+
+class EvaluationRunListItemResponse(BaseModel):
+    """Compact metadata for an evaluation run returned in GET /evaluations."""
+
+    id: UUID
+    run_name: str
+    status: str
+    run_format: Literal["phase6", "phase7", "unknown"]
+    phase: str | None = None
+    schema_version: str | None = None
+    evaluated_at: str | None = None
+    created_at: datetime
+    config: dict[str, Any] = Field(default_factory=dict)
+    methods: list[str] = Field(default_factory=list)
+    pipelines: list[str] = Field(default_factory=list)
+    counts: dict[str, Any] | None = None
+    corpus: dict[str, Any] | None = None
+    has_paired_comparison: bool = False
+    has_per_question: bool = False
+
+
+class EvaluationRunListResponse(BaseModel):
+    """Paginated list of evaluation runs returned by GET /evaluations."""
+
+    items: list[EvaluationRunListItemResponse]
+    total: int = Field(..., ge=0)
+    limit: int = Field(..., ge=1)
+    offset: int = Field(..., ge=0)
+
+
+class EvaluationRunDetailResponse(BaseModel):
+    """Full stored evaluation run payload returned by GET /evaluations/{run_id}."""
+
+    id: UUID
+    run_name: str
+    status: str
+    run_format: Literal["phase6", "phase7", "unknown"]
+    created_at: datetime
+    config: dict[str, Any] = Field(default_factory=dict)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class Phase6MethodSummaryResponse(BaseModel):
+    """Compact summary for a single Phase 6 retrieval method (without per-question lists)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    method: str
+    metrics: dict[str, Any] | None = None
+    latency: dict[str, Any] | None = None
+    warmup: dict[str, Any] | None = None
+    unanswerable_diagnostics: dict[str, Any] | None = None
+
+
+class Phase7PipelineSummaryResponse(BaseModel):
+    """Compact summary for a single Phase 7 evaluation pipeline (without per-question lists)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    pipeline: str
+    total_questions: int | None = None
+    completed_questions: int | None = None
+    error_count: int | None = None
+    errors: list[dict[str, Any]] = Field(default_factory=list)
+    retrieval_final_attempt: dict[str, Any] | None = None
+    retrieval_cumulative_pool: dict[str, Any] | None = None
+    answer_quality: dict[str, Any] | None = None
+    citation_quality: dict[str, Any] | None = None
+    abstention_quality: dict[str, Any] | None = None
+    agent_retry_diagnostics: dict[str, Any] | None = None
+    latency: dict[str, Any] | None = None
+    gemini_cost: dict[str, Any] | None = None
+
+
+class EvaluationRunSummaryResponse(BaseModel):
+    """Frontend-friendly evaluation summary preserving Phase 6 and Phase 7 formats."""
+
+    id: UUID
+    run_name: str
+    status: str
+    run_format: Literal["phase6", "phase7", "unknown"]
+    phase: str | None = None
+    run_status: str | None = None
+    schema_version: str | None = None
+    evaluated_at: str | None = None
+    created_at: datetime
+    benchmark_version: str | None = None
+    benchmark_sha256: str | None = None
+    qrels_sha256: str | None = None
+    qrels_reviewed: bool | None = None
+    corpus: dict[str, Any] | None = None
+    counts: dict[str, Any] | None = None
+    warmup: dict[str, Any] | None = None
+    config: dict[str, Any] = Field(default_factory=dict)
+    methods: dict[str, Phase6MethodSummaryResponse] | None = None
+    pipelines: dict[str, Phase7PipelineSummaryResponse] | None = None
+    paired_comparison: dict[str, Any] | None = None
+    error: dict[str, Any] | None = None
+    extra_metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class EvaluationQuestionItemResponse(BaseModel):
+    """Per-question evaluation entry preserving Phase 6 method or Phase 7 pipeline data."""
+
+    model_config = ConfigDict(extra="allow")
+
+    question_id: str | None = None
+    question_type: str | None = None
+    is_answerable: bool | None = None
+    expected_doc_id: str | None = None
+    expected_page: int | None = None
+    pipelines: dict[str, dict[str, Any]] | None = None
+    methods: dict[str, dict[str, Any]] | None = None
+
+
+class EvaluationQuestionListResponse(BaseModel):
+    """Paginated per-question evaluation results returned by GET /evaluations/{run_id}/questions."""
+
+    run_id: UUID
+    run_name: str
+    status: str
+    run_format: Literal["phase6", "phase7", "unknown"]
+    available: bool
+    message: str | None = None
+    items: list[EvaluationQuestionItemResponse] = Field(default_factory=list)
+    total: int = Field(..., ge=0)
+    limit: int = Field(..., ge=1)
+    offset: int = Field(..., ge=0)

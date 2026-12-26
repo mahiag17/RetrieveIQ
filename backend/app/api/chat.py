@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.api.dependencies import get_dense_retriever, get_llm
-from app.api.schemas import ChatRequest, ChatResponse, CitationResponse
+from app.api.schemas import ChatRequest, ChatResponse, CitationResponse, ErrorResponse
 from app.config import get_settings
 from app.db.session import get_db
 from app.llm.base import BaseLLM, LLMConfigurationError, LLMError
@@ -21,7 +21,16 @@ NO_PASSAGES_ANSWER = (
 )
 
 
-@router.post("/chat", response_model=ChatResponse)
+@router.post(
+    "/chat",
+    response_model=ChatResponse,
+    summary="Answer a single research question with dense retrieval and citations",
+    responses={
+        422: {"model": ErrorResponse, "description": "Invalid request payload."},
+        502: {"model": ErrorResponse, "description": "Upstream language model failure."},
+        503: {"model": ErrorResponse, "description": "Retrieval backend or LLM configuration unavailable."},
+    },
+)
 def chat(
     payload: ChatRequest,
     db: Session = Depends(get_db),
