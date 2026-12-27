@@ -345,8 +345,11 @@ def _serialize_message(message: Message) -> dict[str, Any]:
     citations_payload: list[dict[str, Any]] = []
     for cit in ordered_citations:
         document_title = cit.doc_id
-        if cit.chunk is not None and cit.chunk.document is not None:
-            document_title = cit.chunk.document.title
+        excerpt: str | None = None
+        if cit.chunk is not None:
+            excerpt = cit.chunk.text
+            if cit.chunk.document is not None:
+                document_title = cit.chunk.document.title
         citations_payload.append(
             {
                 "id": cit.id,
@@ -355,6 +358,7 @@ def _serialize_message(message: Message) -> dict[str, Any]:
                 "doc_id": cit.doc_id,
                 "document_title": document_title,
                 "page": int(cit.page),
+                "excerpt": excerpt,
                 "created_at": cit.created_at,
             }
         )
@@ -817,6 +821,16 @@ def generate_conversation_turn(
             f"Failed to persist assistant response and citations: {exc}"
         ) from exc
 
+    excerpt_by_chunk: dict[str, str] = {}
+    if validated_citations:
+        cit_chunk_ids = [item["chunk_id"] for item in validated_citations]
+        chunk_rows = db.execute(
+            select(DocumentChunk.chunk_id, DocumentChunk.text).where(
+                DocumentChunk.chunk_id.in_(cit_chunk_ids)
+            )
+        ).all()
+        excerpt_by_chunk = {str(cid): str(txt) for cid, txt in chunk_rows}
+
     serialized_citations = [
         {
             "id": cit_row.id,
@@ -825,6 +839,7 @@ def generate_conversation_turn(
             "doc_id": cit_row.doc_id,
             "document_title": title_by_chunk.get(cit_row.chunk_id, cit_row.doc_id),
             "page": int(cit_row.page),
+            "excerpt": excerpt_by_chunk.get(cit_row.chunk_id),
             "created_at": cit_row.created_at,
         }
         for cit_row in persisted_citations

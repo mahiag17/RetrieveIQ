@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -44,6 +44,7 @@ from app.llm.base import BaseLLM  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.services.conversations import (  # noqa: E402
     GUEST_USER_EMAIL,
+    _serialize_message,
     create_user_message,
     get_or_create_guest_user,
 )
@@ -329,11 +330,35 @@ class TestConversationsAPI(unittest.TestCase):
         items_b = hist_b.json()["items"]
         self.assertEqual([m["role"] for m in items_b], ["user", "assistant"])
         self.assertEqual(len(items_b[1]["citations"]), 1)
+        cit_b = items_b[1]["citations"][0]
         self.assertEqual(
-            items_b[1]["citations"][0]["document_title"],
-            "Retrieval-Augmented Generation",
+            set(cit_b.keys()),
+            {
+                "id",
+                "citation_number",
+                "chunk_id",
+                "doc_id",
+                "document_title",
+                "page",
+                "excerpt",
+                "created_at",
+            },
         )
-        self.assertEqual(items_b[1]["citations"][0]["page"], 2)
+        self.assertEqual(cit_b["document_title"], "Retrieval-Augmented Generation")
+        self.assertEqual(cit_b["page"], 2)
+        self.assertEqual(
+            cit_b["excerpt"],
+            "RAG combines parametric and non-parametric memory.",
+        )
+
+        # Single message fetch returns identical citation provenance + excerpt
+        single_b = client.get(f"/conversations/{c_b}/messages/{m2_id}")
+        self.assertEqual(single_b.status_code, 200)
+        self.assertEqual(len(single_b.json()["citations"]), 1)
+        self.assertEqual(
+            single_b.json()["citations"][0]["excerpt"],
+            "RAG combines parametric and non-parametric memory.",
+        )
 
         # Single message fetch succeeds for Convo A, rejects message from Convo B with 404
         ok_msg = client.get(f"/conversations/{c_a}/messages/{created_ids[1]}")
@@ -443,6 +468,164 @@ class TestConversationsAPI(unittest.TestCase):
             "/conversations/{conversation_id}/messages/{message_id}",
         ):
             self.assertIn(expected_path, paths)
+
+    def test_legacy_missing_chunk_citation_handled_safely_and_no_n_plus_one_queries(self) -> None:
+        client = self._make_client()
+        convo_one = client.post("/conversations", json={"title": "1 Citation"}).json()["id"]
+        convo_many = client.post("/conversations", json={"title": "5 Citations"}).json()["id"]
+        convo_legacy = client.post("/conversations", json={"title": "Legacy Orphan"}).json()["id"]
+
+        with self.SessionFactory() as db:
+            doc = Document(
+                user_id=None,
+                doc_id="colbert",
+                title="ColBERT: Efficient Passage Search",
+                filename="colbert.pdf",
+                file_path="backend/data/papers/colbert.pdf",
+                page_count=10,
+                status="completed",
+            )
+            db.add(doc)
+            db.flush()
+            chunks = [
+                DocumentChunk(
+                    chunk_id=f"colbert_p000{i + 1}_c0000_aaaa000{i}",
+                    document_id=doc.id,
+                    doc_id="colbert",
+                    page=i + 1,
+                    text=f"Exact chunk passage number {i + 1} from ColBERT.",
+                )
+                for i in range(5)
+            ]
+            db.add_all(chunks)
+            db.flush()
+
+            m_one = Message(
+                conversation_id=uuid.UUID(convo_one),
+                role="assistant",
+                content="Answer with one citation [1].",
+            )
+            m_many = Message(
+                conversation_id=uuid.UUID(convo_many),
+                role="assistant",
+                content="Answer with five citations [1][2][3][4][5].",
+            )
+            db.add_all([m_one, m_many])
+            db.flush()
+
+            db.add(
+                Citation(
+                    message_id=m_one.id,
+                    chunk_id=chunks[0].chunk_id,
+                    doc_id="colbert",
+                    page=1,
+                    citation_number=1,
+                )
+            )
+            for idx, ch in enumerate(chunks, start=1):
+                db.add(
+                    Citation(
+                        message_id=m_many.id,
+                        chunk_id=ch.chunk_id,
+                        doc_id="colbert",
+                        page=idx,
+                        citation_number=idx,
+                    )
+                )
+            db.commit()
+            m_many_id = m_many.id
+
+        # 1. Verify constant SQL query count between 1 citation and 5 citations (no N+1).
+        select_counts: list[int] = []
+        active_counting = {"enabled": False, "count": 0}
+
+        def _count_selects(_conn, _cursor, statement, _params, _context, _executemany) -> None:
+            if active_counting["enabled"] and statement.lstrip().upper().startswith("SELECT"):
+                active_counting["count"] += 1
+
+        event.listen(self.engine, "before_cursor_execute", _count_selects)
+        try:
+            for path in (
+                f"/conversations/{convo_one}/messages",
+                f"/conversations/{convo_many}/messages",
+                f"/conversations/{convo_many}/messages/{m_many_id}",
+            ):
+                active_counting["count"] = 0
+                active_counting["enabled"] = True
+                resp = client.get(path)
+                active_counting["enabled"] = False
+                self.assertEqual(resp.status_code, 200)
+                select_counts.append(active_counting["count"])
+        finally:
+            event.remove(self.engine, "before_cursor_execute", _count_selects)
+
+        # Scaling from 1 to 5 citations emits zero extra queries; single-message lookup omits pagination COUNT(*).
+        self.assertEqual(select_counts[0], select_counts[1])
+        self.assertEqual(select_counts[2], select_counts[1] - 1)
+
+        many_cits = client.get(f"/conversations/{convo_many}/messages/{m_many_id}").json()["citations"]
+        self.assertEqual(len(many_cits), 5)
+        self.assertEqual(
+            [c["excerpt"] for c in many_cits],
+            [f"Exact chunk passage number {i + 1} from ColBERT." for i in range(5)],
+        )
+
+        # 2. Legacy orphaned citation (chunk_id missing in document_chunks) returns excerpt=None cleanly.
+        m_legacy_id = uuid.uuid4()
+        c_legacy_id = uuid.uuid4()
+        now_ts = datetime(2026, 12, 27, 10, 0, tzinfo=timezone.utc)
+        with self.engine.begin() as conn:
+            conn.execute(text("PRAGMA foreign_keys=OFF"))
+            conn.execute(
+                text(
+                    "INSERT INTO messages (id, conversation_id, role, content, created_at) "
+                    "VALUES (:id, :cid, 'assistant', 'Legacy citation [1].', :ts)"
+                ),
+                {"id": m_legacy_id.hex, "cid": uuid.UUID(convo_legacy).hex, "ts": now_ts},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO citations (id, message_id, chunk_id, doc_id, page, citation_number, created_at) "
+                    "VALUES (:id, :mid, 'missing_legacy_chunk', 'legacy_doc', 4, 1, :ts)"
+                ),
+                {"id": c_legacy_id.hex, "mid": m_legacy_id.hex, "ts": now_ts},
+            )
+            conn.execute(text("PRAGMA foreign_keys=ON"))
+
+        leg_hist = client.get(f"/conversations/{convo_legacy}/messages")
+        self.assertEqual(leg_hist.status_code, 200)
+        leg_cit = leg_hist.json()["items"][0]["citations"][0]
+        self.assertIsNone(leg_cit["excerpt"])
+        self.assertEqual(leg_cit["doc_id"], "legacy_doc")
+        self.assertEqual(leg_cit["document_title"], "legacy_doc")
+        self.assertEqual(leg_cit["page"], 4)
+
+        leg_single = client.get(f"/conversations/{convo_legacy}/messages/{m_legacy_id}")
+        self.assertEqual(leg_single.status_code, 200)
+        self.assertIsNone(leg_single.json()["citations"][0]["excerpt"])
+
+        # Direct ORM unit check when cit.chunk is None
+        detached_msg = Message(
+            id=uuid.uuid4(),
+            conversation_id=uuid.UUID(convo_legacy),
+            role="assistant",
+            content="Detached [1].",
+            created_at=now_ts,
+        )
+        detached_cit = Citation(
+            id=uuid.uuid4(),
+            message_id=detached_msg.id,
+            chunk_id="missing_detached",
+            doc_id="detached_doc",
+            page=2,
+            citation_number=1,
+            created_at=now_ts,
+        )
+        detached_cit.chunk = None  # type: ignore[assignment]
+        detached_msg.citations = [detached_cit]
+        serialized = _serialize_message(detached_msg)
+        self.assertIsNone(serialized["citations"][0]["excerpt"])
+        self.assertEqual(serialized["citations"][0]["document_title"], "detached_doc")
 
 
 if __name__ == "__main__":

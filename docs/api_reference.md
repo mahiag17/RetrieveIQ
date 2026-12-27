@@ -65,9 +65,9 @@ Uses persistent guest-user scoping (`guest@retrieveiq.local` until full auth is 
 | `GET` | `/conversations` | `200 OK` | Paginated conversations (`limit` `1–100`, `offset >= 0`) ordered by `updated_at DESC`. |
 | `GET` | `/conversations/{conversation_id}` | `200 OK` | Retrieve single conversation metadata and `message_count`. |
 | `DELETE` | `/conversations/{conversation_id}` | `200 OK` | Delete conversation and cascade its `messages` and `citations`. |
-| `GET` | `/conversations/{conversation_id}/messages` | `200 OK` | Chronological paginated message history (`limit` `1–200`, `offset >= 0`) with ordered persisted citations. |
-| `GET` | `/conversations/{conversation_id}/messages/{message_id}` | `200 OK` | Fetch a single message verifying both conversation and user ownership. |
-| `POST` | `/conversations/{conversation_id}/messages` | `201 Created` | Accepts `role: "user"` + non-empty `content` (plus optional `top_k`, `candidate_k`, `doc_id`, `max_retries`). Commits the user message, runs the Phase 7 LangGraph agent with bounded history, verifies citations via `CitationVerifier`, and atomically persists the assistant reply and numbered citations (`Citation.citation_number`). |
+| `GET` | `/conversations/{conversation_id}/messages` | `200 OK` | Chronological paginated message history (`limit` `1–200`, `offset >= 0`) with ordered persisted citations (including `excerpt` from `DocumentChunk.text`, or `null` for legacy citations without a chunk). |
+| `GET` | `/conversations/{conversation_id}/messages/{message_id}` | `200 OK` | Fetch a single message verifying both conversation and user ownership, including citation `excerpt` provenance. |
+| `POST` | `/conversations/{conversation_id}/messages` | `201 Created` | Accepts `role: "user"` + non-empty `content` (plus optional `top_k`, `candidate_k`, `doc_id`, `max_retries`). Commits the user message, runs the Phase 7 LangGraph agent with bounded history, verifies citations via `CitationVerifier`, and atomically persists the assistant reply and numbered citations (`Citation.citation_number`) with supporting `excerpt` text. |
 
 ---
 

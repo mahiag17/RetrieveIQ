@@ -329,20 +329,72 @@ class TestConversationAgentAPI(unittest.TestCase):
 
         self.assertEqual(len(data["citations"]), 2)
         self.assertEqual([c["citation_number"] for c in data["citations"]], [1, 2])
+        self.assertEqual(
+            set(data["citations"][0].keys()),
+            {
+                "id",
+                "citation_number",
+                "chunk_id",
+                "doc_id",
+                "document_title",
+                "page",
+                "excerpt",
+                "created_at",
+            },
+        )
         self.assertEqual(data["citations"][0]["chunk_id"], self.passages["lora_intro"]["chunk_id"])
         self.assertEqual(data["citations"][0]["doc_id"], "lora")
         self.assertEqual(data["citations"][0]["page"], 4)
+        self.assertEqual(data["citations"][0]["excerpt"], self.passages["lora_intro"]["text"])
         self.assertEqual(data["citations"][1]["page"], 6)
         self.assertEqual(
             data["citations"][1]["document_title"],
             "LoRA: Low-Rank Adaptation of Large Language Models",
         )
+        self.assertEqual(data["citations"][1]["excerpt"], self.passages["lora_rank"]["text"])
+        self.assertEqual(
+            data["assistant_message"]["citations"],
+            data["citations"],
+        )
 
-        # Verify persisted citations returned identically by GET /messages
+        # Verify persisted citations and excerpts returned identically by GET /messages & GET /messages/{id}
         hist = client.get(f"/conversations/{convo_id}/messages").json()
         self.assertEqual(hist["total"], 2)
         self.assertEqual([m["role"] for m in hist["items"]], ["user", "assistant"])
         self.assertEqual([c["citation_number"] for c in hist["items"][1]["citations"]], [1, 2])
+        self.assertEqual(
+            [c["excerpt"] for c in hist["items"][1]["citations"]],
+            [self.passages["lora_intro"]["text"], self.passages["lora_rank"]["text"]],
+        )
+
+        # Verify POST /conversations/{id}/messages loads citation excerpts in a single batched IN query (no N+1).
+        chunk_selects: list[str] = []
+        recording = {"on": True}
+
+        def _record_chunk_select(_conn, _cursor, statement, _params, _context, _executemany) -> None:
+            if recording["on"] and "FROM document_chunks" in statement:
+                chunk_selects.append(statement)
+
+        event.listen(self.engine, "before_cursor_execute", _record_chunk_select)
+        try:
+            r_batch = client.post(
+                f"/conversations/{convo_id}/messages",
+                json={"role": "user", "content": "What is LoRA?"},
+            )
+            recording["on"] = False
+        finally:
+            event.remove(self.engine, "before_cursor_execute", _record_chunk_select)
+        self.assertEqual(r_batch.status_code, 201)
+        self.assertEqual(len(chunk_selects), 1)
+        self.assertEqual(len(r_batch.json()["citations"]), 2)
+
+        asst_id_str = data["assistant_message"]["id"]
+        single = client.get(f"/conversations/{convo_id}/messages/{asst_id_str}")
+        self.assertEqual(single.status_code, 200)
+        self.assertEqual(
+            [c["excerpt"] for c in single.json()["citations"]],
+            [self.passages["lora_intro"]["text"], self.passages["lora_rank"]["text"]],
+        )
 
         # Verify DB unique constraint blocks duplicate citation_number within same message
         asst_id = uuid.UUID(data["assistant_message"]["id"])

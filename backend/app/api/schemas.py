@@ -222,6 +222,10 @@ class MessageCitationResponse(BaseModel):
     doc_id: str
     document_title: str
     page: int = Field(..., ge=1)
+    excerpt: str | None = Field(
+        default=None,
+        description="Verbatim supporting chunk text from DocumentChunk.text, or null if unavailable.",
+    )
     created_at: datetime
 
 
