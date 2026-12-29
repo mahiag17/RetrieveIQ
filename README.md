@@ -1,402 +1,302 @@
 # RetrieveIQ
 
-An evidence-first, full-stack AI research paper assistant that answers questions over uploaded PDF papers with **verifiable page-level citations**, **strict provenance checks**, and **explicit insufficient-evidence abstention**.
+An evidence-first, full-stack AI research paper assistant that answers questions from uploaded PDFs with **verifiable page-level citations**, **strict provenance checks**, and **insufficient-evidence abstention**.
 
 ---
 
-## 1. Project Overview
+## Overview
 
-**RetrieveIQ** helps researchers, engineers, and students query collections of technical PDFs without guessing where claims originate or trusting ungrounded LLM answers.
-
-### The Problem It Solves
-Standard LLM Q&A workflows and naive vector RAG pipelines often suffer from three failure modes when working with scientific literature:
-1. **Unverified or fabricated citations:** Models invent paper references, shift page numbers, or cite chunks that were never supplied.
-2. **Insufficient single-pass retrieval:** Technical terminology (e.g., model hyperparameters, equation terms) and paraphrased conceptual queries fail under dense-only or keyword-only search alone.
-3. **Forced answering on missing evidence:** Instead of abstaining when the indexed corpus lacks an answer, standard prompts speculate.
-
-### How Users Interact with Research Papers
-- **Upload & Index (`/documents`):** Upload research PDFs, track background ingestion status (`pending → processing → completed | failed`), inspect failure diagnostics, and delete managed uploads along with their chunks and Qdrant vectors.
-- **Ask & Verify (`/chat`):** Ask questions across all indexed papers or scope retrieval to a single paper. Responses include inline clickable citation markers (`[1]`, `[2]`), expandable citation cards, and a slide-over/side Citation Inspector displaying the exact paper title, 1-based page number, `doc_id`, `chunk_id`, and verbatim supporting excerpt.
-- **Evaluate (`/evaluations` & `/evaluations/:runId`):** Inspect stored Phase 6 retrieval benchmarks and Phase 7 agent-vs-baseline evaluation runs with interactive comparison tables, Recharts visualizations, and paginated per-question diagnostics.
+**RetrieveIQ** helps researchers, engineers, and students query technical PDFs without guessing where answers come from or trusting ungrounded LLM claims. Unlike standard chatbots that fabricate references or speculate on missing context, RetrieveIQ pairs hybrid retrieval and cross-encoder reranking with a LangGraph agent that grades evidence before generating an answer. Every inline citation (`[1]`, `[2]`) is verified against retrieved passages and linked to its exact document ID, 1-based page number, and supporting chunk excerpt in PostgreSQL.
 
 ---
 
-## 2. Key Features
+## Key Features
 
-- **Multi-PDF Upload & Lifecycle Management:** Multipart PDF upload (`HTTP 202 Accepted`) with file extension, MIME, magic-byte (`%PDF-`), page-count, and size validation, automatic status polling, and cascading PostgreSQL/Qdrant cleanup.
-- **Page-Aware Document Chunking:** Per-page extraction using PyMuPDF, conservative repeated header/footer cleaning, line-break hyphenation repair, and deterministic character chunking (`500` chars, `75` overlap) that never merges text across page boundaries.
-- **BM25 & Dense Vector Retrieval:** Independent lexical search (`BM25Retriever` via `rank-bm25`) and semantic similarity search (`DenseRetriever` via `BAAI/bge-small-en-v1.5` 384-dim embeddings in Qdrant).
-- **Hybrid Retrieval via Reciprocal Rank Fusion (RRF):** Combines BM25 and dense candidate pools (`candidate_k=20`, `rrf_k=60`) deduplicated by `chunk_id`.
-- **Cross-Encoder Reranking:** Rescores fused `(question, passage)` candidates using `cross-encoder/ms-marco-MiniLM-L-6-v2` via `sentence-transformers`.
-- **LangGraph Agentic RAG Pipeline:** Stateful `StateGraph` orchestrating retrieval, evidence grading, query rewriting, bounded retries, grounded generation, and citation verification.
-- **Evidence Grading & Query Rewriting:** LLM grader classifies retrieved passages as `sufficient` or `insufficient` and returns approved chunk IDs; insufficient passes trigger query rewriting with normalized deduplication against prior attempts.
-- **Retry Limits & Abstention:** Configurable retry budget (`max_retries=2` by default) and fail-closed abstention (`"Insufficient verified evidence..."`) when evidence remains insufficient or citation provenance fails.
-- **Gemini-Powered Answer Generation:** Uses Google Gemini (`gemini-2.5-flash` via `google-genai`) prompted strictly from accepted passages.
-- **Citation Verification & Page-Level Traceability:** `CitationVerifier` validates `[N]` markers against supplied passages and the session's `retrieved_chunk_pool`, stripping out-of-range references and preserving `doc_id`, `chunk_id`, `page`, and excerpt text in PostgreSQL.
-- **Persistent Conversation History:** Multi-turn PostgreSQL conversation and message persistence with URL query state (`?conversation=<id>`) surviving browser refreshes.
-- **Evaluation Dashboard:** Read-only `/evaluations` and `/evaluations/:runId` views rendering Phase 6 retrieval comparisons, Phase 7 pipeline/paired metrics, Recharts charts, and filterable per-question inspection.
+- **Async PDF Management:** Upload research PDFs (`HTTP 202`), track background processing (`pending → processing → completed | failed`), and cleanly delete documents across PostgreSQL, Qdrant, and disk.
+- **Page-Aware Ingestion:** Extracts text per page with PyMuPDF, cleans repeated headers/footers and line-break hyphenation, and builds deterministic chunks (`500` chars, `75` overlap) that never cross page boundaries.
+- **Hybrid Retrieval & Reranking:** Combines lexical search (`BM25`) and semantic search (`BAAI/bge-small-en-v1.5` in Qdrant) via Reciprocal Rank Fusion (`k=60`), followed by `cross-encoder/ms-marco-MiniLM-L-6-v2` reranking.
+- **LangGraph Agentic RAG:** Grades retrieved evidence with Gemini (`gemini-2.5-flash`), rewrites insufficient queries (up to `2` retries), or abstains safely instead of guessing.
+- **Verified Citations & Excerpts:** Strips out-of-range references and displays clickable inline citations with document titles, page numbers, chunk IDs, and verbatim excerpts.
+- **Conversation History & Evaluation Dashboard:** Persists multi-turn threads in PostgreSQL and provides an interactive React dashboard (`/evaluations`) with Phase 6/7 charts and per-question diagnostics.
 
 ---
 
-## 3. System Architecture
+## System Architecture
 
-1. **Frontend (`frontend/`)** serves a React + TypeScript SPA on Vite (`:5173`), routing `/api/*` requests to the FastAPI backend (`:8000`) via Vite's dev proxy.
-2. **Document Ingestion** validates uploaded PDFs synchronously, saves a `pending` row in PostgreSQL, and runs background extraction, cleaning, chunking, embedding (`BAAI/bge-small-en-v1.5`), and Qdrant vector upsert using an independent SQLAlchemy session. PostgreSQL stores authoritative chunk text; Qdrant stores only 384-dim vectors and minimal `{chunk_id, doc_id, page}` payload links.
-3. **Agentic Q&A (`POST /conversations/{id}/messages`)** persists the user message, invokes the LangGraph workflow (`hybrid_rerank` retrieval → Gemini evidence grading → optional query rewrite/retry → Gemini answer generation → `CitationVerifier`), and persists the assistant reply plus numbered `Citation` records.
+The React frontend proxies `/api/*` requests to FastAPI (`:8000`). Uploaded PDFs are processed asynchronously into PostgreSQL (source of truth for text and metadata) and Qdrant (384-dim dense vectors). Chat requests run through the LangGraph agent and `CitationVerifier` before saving replies and numbered citations.
 
 ```mermaid
 flowchart LR
     User["User Browser (React + Vite :5173)"] -->|"/api proxy"| API["FastAPI Backend (:8000)"]
 
     subgraph Ingestion["Async PDF Ingestion"]
-        API -->|"POST /documents (202)"| Validate["PDF Validation & PyMuPDF"]
-        Validate --> CleanChunk["Cleaner & Page-Aware Chunker"]
-        CleanChunk --> PGDoc[("PostgreSQL: documents & document_chunks")]
-        CleanChunk --> Embed["BGE-small-en-v1.5 (384-dim)"]
-        Embed --> Qdrant[("Qdrant Vector Store")]
+        API -->|"POST /documents"| Process["PyMuPDF + Cleaner + Page Chunker"]
+        Process --> PG[("PostgreSQL (Metadata & Chunk Text)")]
+        Process -->|"BGE-small-en-v1.5"| Qdrant[("Qdrant (384-dim Vectors)")]
     end
 
     subgraph Agent["LangGraph Research Agent"]
-        API -->|"POST /conversations/{id}/messages"| Retrieve["RetrievalDispatcher (BM25 + Dense -> RRF -> Cross-Encoder)"]
-        Retrieve <--> PGDoc
+        API -->|"POST /conversations/{id}/messages"| Retrieve["Hybrid Retrieval + Rerank"]
+        Retrieve <--> PG
         Retrieve <--> Qdrant
-        Retrieve --> Grader["Evidence Grader (Gemini)"]
-        Grader -->|"insufficient & retries left"| Rewriter["Query Rewriter (Gemini)"]
-        Rewriter --> Retrieve
-        Grader -->|"insufficient & budget exhausted"| Abstain["Abstain Safely"]
-        Grader -->|"sufficient"| Gen["Grounded Answer Generator (Gemini)"]
-        Gen --> Verify["CitationVerifier (Provenance & Page Check)"]
-        Verify --> PGChat[("PostgreSQL: conversations, messages, citations")]
-        Abstain --> PGChat
+        Retrieve --> Grade["Evidence Grader (Gemini)"]
+        Grade -->|"insufficient (retry <= 2)"| Rewrite["Query Rewriter"]
+        Rewrite --> Retrieve
+        Grade -->|"no evidence left"| Abstain["Abstain Safely"]
+        Grade -->|"sufficient"| Generate["Gemini Answer + CitationVerifier"]
+        Generate --> PG
+        Abstain --> PG
     end
-
-    API <-->|"GET /evaluations*"| PGEval[("PostgreSQL: evaluation_runs")]
 ```
 
 ---
 
-## 4. Technology Stack
+## Technology Stack
 
-| Layer | Technologies Verified in Repository |
+| Layer | Technologies |
 | :--- | :--- |
-| **Frontend** | React 19, TypeScript, Vite 8, Tailwind CSS v4 (`@tailwindcss/vite`), React Router v7, Recharts 3, Lucide React, Vitest, React Testing Library |
-| **Backend** | Python 3.12+ (developed/verified on Python 3.14), FastAPI, Uvicorn, Pydantic Settings, SQLAlchemy 2.0, Alembic, `pymupdf`, `pypdf`, `python-multipart` |
-| **Databases** | PostgreSQL 16 (`postgres:16-alpine`, `psycopg`), Qdrant (`qdrant/qdrant:latest`, `qdrant-client`) |
-| **AI & RAG** | Google Gemini API (`google-genai`, `gemini-2.5-flash`), BM25 (`rank-bm25`), BGE Embeddings (`BAAI/bge-small-en-v1.5` via `sentence-transformers`), Reciprocal Rank Fusion (`k=60`), Cross-Encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`), LangGraph (`langgraph`) |
+| **Frontend** | React 19, TypeScript, Vite 8, Tailwind CSS v4, React Router v7, Recharts 3, Lucide React, Vitest, React Testing Library |
+| **Backend** | Python 3.12+ (verified on 3.14), FastAPI, Uvicorn, SQLAlchemy 2.0, Alembic, Pydantic Settings, PyMuPDF |
+| **Databases** | PostgreSQL 16 (`postgres:16-alpine`), Qdrant (`qdrant/qdrant:latest`) |
+| **AI & RAG** | Google Gemini API (`google-genai`, `gemini-2.5-flash`), BM25 (`rank-bm25`), BGE Embeddings (`BAAI/bge-small-en-v1.5`), RRF, Cross-Encoder (`cross-encoder/ms-marco-MiniLM-L-6-v2`), LangGraph |
 
 ---
 
-## 5. Project Structure
+## Project Structure
 
 ```text
 RetrieveIQ/
-├── PROJECT_CONTEXT.md                  # Core architecture rules and conventions
-├── README.md                           # Full project guide
-├── docker-compose.yml                  # PostgreSQL 16 & Qdrant services with health checks
-├── .env.example                        # Root environment variable template
+├── PROJECT_CONTEXT.md        # Core design rules and project conventions
+├── docker-compose.yml        # PostgreSQL 16 and Qdrant containers with health checks
+├── .env.example              # Backend environment template
 ├── backend/
-│   ├── alembic.ini                     # Alembic configuration
-│   ├── alembic/versions/               # PostgreSQL schema migrations (3 revisions)
-│   ├── requirements.txt                # Python dependencies
-│   ├── Dockerfile                      # Backend container build
+│   ├── alembic/              # Database schema migrations
+│   ├── requirements.txt      # Python dependencies
 │   ├── app/
-│   │   ├── main.py                     # FastAPI app factory, /health, router registration
-│   │   ├── config.py                   # Pydantic Settings loader (.env)
-│   │   ├── agent/                      # LangGraph state, graph, nodes, grader, rewriter, prompts
-│   │   ├── api/                        # Routers: documents, conversations, evaluations, chat, schemas, dependencies
-│   │   ├── citations/                  # CitationVerifier provenance engine
-│   │   ├── db/                         # SQLAlchemy base, session management, 7 ORM models
-│   │   ├── evaluation/                 # metrics.py, qrels.py, Phase 6 runner.py, Phase 7 agent_eval.py
-│   │   ├── ingestion/                  # pdf_loader.py, cleaner.py, chunker.py, pipeline.py
-│   │   ├── llm/                        # BaseLLM, GeminiClient (google-genai), prompts, citation parsing
-│   │   ├── retrieval/                  # bm25_index.py, dense.py, embedder.py, vector_store.py, hybrid.py, reranker.py, dispatcher.py
-│   │   └── services/                   # documents.py, conversations.py, evaluations.py
-│   ├── data/
-│   │   ├── papers/                     # 9 benchmark arXiv PDFs
-│   │   ├── benchmark.json              # 52 benchmark questions (45 answerable, 7 unanswerable)
-│   │   ├── benchmark.schema.json       # JSON Schema Draft 2020-12 validator
-│   │   └── benchmark_qrels.json        # 71 manually audited relevant chunk judgments
-│   ├── scripts/                        # validate_benchmark.py, run_eval.py, run_agent_eval.py
-│   └── tests/                          # 25+ unittest suites covering ingestion, retrieval, agent, DB, API
+│   │   ├── main.py           # FastAPI entrypoint and /health endpoint
+│   │   ├── config.py         # Pydantic settings loaded from .env
+│   │   ├── agent/            # LangGraph state, graph, grader, and rewriter
+│   │   ├── api/              # REST routers (/documents, /conversations, /evaluations, /chat)
+│   │   ├── citations/        # CitationVerifier provenance checks
+│   │   ├── db/               # SQLAlchemy session and ORM models
+│   │   ├── evaluation/       # Phase 6 & Phase 7 metrics, qrels, and runners
+│   │   ├── ingestion/        # PDF extraction, cleaning, chunking, and pipeline
+│   │   ├── llm/              # Gemini client, prompts, and citation mapping
+│   │   ├── retrieval/        # BM25, dense, RRF hybrid, cross-encoder, dispatcher
+│   │   └── services/         # Business logic for documents, chat, evaluations
+│   ├── data/                 # 9 benchmark PDFs, benchmark.json, benchmark_qrels.json
+│   ├── scripts/              # Benchmark validation and evaluation CLIs
+│   └── tests/                # Backend unittest suites
 ├── frontend/
-│   ├── package.json                    # Frontend dependencies and npm scripts
-│   ├── vite.config.ts                  # Vite configuration & /api -> :8000 dev proxy
-│   ├── .env.example                    # VITE_API_BASE_URL and VITE_BACKEND_URL template
+│   ├── package.json          # Frontend scripts and dependencies
+│   ├── vite.config.ts        # Vite config and /api proxy to :8000
 │   └── src/
-│       ├── App.tsx                     # Lazy-loaded routes (/, /chat, /documents, /evaluations, /evaluations/:runId)
-│       ├── components/                 # layout/, ui/, chat/, evaluations/ (Phase 6/7 charts & per-question views)
-│       ├── hooks/                      # useBackendHealth.ts, useDocumentStatusPolling.ts
-│       ├── pages/                      # ChatPage.tsx, UploadPage.tsx, EvaluationsPage.tsx, EvaluationDetailPage.tsx
-│       ├── services/                   # apiClient.ts + document, conversation, evaluation, health services
-│       └── types/                      # Shared TypeScript interfaces matching FastAPI schemas
-└── docs/                               # Schema, RAG, API reference, and Phase 6/7 evaluation reports
+│       ├── App.tsx           # Lazy-loaded routes (/chat, /documents, /evaluations)
+│       ├── components/       # UI primitives, chat, citation inspector, charts
+│       ├── pages/            # Page views and detail routes
+│       ├── services/         # Typed API client and endpoint services
+│       └── types/            # TypeScript contracts matching FastAPI schemas
+└── docs/                     # API reference, schema, and evaluation reports
 ```
 
 ---
 
-## 6. Prerequisites
+## Getting Started
 
-- **Python:** 3.12 or higher (verified on Python 3.14)
-- **Node.js & npm:** Verified on Node.js v24.14.0 and npm 11.9.0
-- **Docker & Docker Compose:** Required for containerized PostgreSQL 16 and Qdrant
-- **Google Gemini API Key:** Required for answer generation, evidence grading, and query rewriting (`GEMINI_API_KEY`)
+### Prerequisites
+- **Python 3.12+** (verified on Python 3.14)
+- **Node.js & npm** (verified on Node v24.14.0, npm 11.9.0)
+- **Docker & Docker Compose**
+- **Google Gemini API Key** (`GEMINI_API_KEY`)
 
----
+### Installation & Setup
 
-## 7. Installation and Setup
+1. **Clone the repository:**
+   ```powershell
+   git clone https://github.com/mahiag17/RetrieveIQ.git
+   cd RetrieveIQ
+   ```
 
-### 1. Clone the Repository
+2. **Create a Python virtual environment and install backend dependencies:**
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\Activate.ps1
+   pip install -r backend\requirements.txt
+   ```
 
-```powershell
-git clone https://github.com/mahiag17/RetrieveIQ.git
-cd RetrieveIQ
-```
+3. **Install frontend dependencies:**
+   ```powershell
+   cd frontend
+   npm install
+   cd ..
+   ```
 
-### 2. Create and Activate the Python Virtual Environment
+4. **Configure environment variables:**
+   ```powershell
+   Copy-Item .env.example .env
+   Copy-Item frontend\.env.example frontend\.env
+   ```
+   Open `.env` and set `GEMINI_API_KEY` (and verify `POSTGRES_PORT` matches your Docker setup).
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-```
+5. **Start PostgreSQL and Qdrant:**
+   ```powershell
+   docker compose up -d
+   docker compose ps
+   ```
 
-### 3. Install Backend Dependencies
-
-```powershell
-pip install -r backend\requirements.txt
-```
-
-### 4. Install Frontend Dependencies
-
-```powershell
-cd frontend
-npm install
-cd ..
-```
-
-### 5. Configure Environment Variables
-
-Create `.env` in the repository root (and optionally `frontend/.env`) from the provided templates:
-
-```powershell
-Copy-Item .env.example .env
-Copy-Item frontend\.env.example frontend\.env
-```
-
-Edit `.env` to set your `GEMINI_API_KEY` and adjust `POSTGRES_PORT` / `POSTGRES_PASSWORD` if needed (default `.env.example` uses port `5432`; adjust to match your local PostgreSQL container port).
-
-### 6. Start PostgreSQL and Qdrant with Docker
-
-```powershell
-docker compose up -d
-docker compose ps
-```
-
-Wait until both `retrieveiq-postgres` and `retrieveiq-qdrant` report `healthy`.
-
-### 7. Run Alembic Database Migrations
-
-```powershell
-.\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
-```
+6. **Apply database migrations:**
+   ```powershell
+   .\.venv\Scripts\alembic.exe -c backend\alembic.ini upgrade head
+   ```
 
 ---
 
-## 8. Running the Application
+## Running the Application
 
-Open two terminals from the repository root (`RetrieveIQ/`).
+Start the backend and frontend in separate terminals from the project root:
 
-### Terminal 1 — Start the FastAPI Backend
-
+**Backend (FastAPI):**
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --app-dir backend --host 0.0.0.0 --port 8000 --reload
 ```
 
-Verify backend health and API docs:
-- **Backend Health Endpoint:** http://localhost:8000/health → `{"status":"ok"}`
-- **Swagger UI Documentation:** http://localhost:8000/docs
-- **OpenAPI Schema:** http://localhost:8000/openapi.json
-
-### Terminal 2 — Start the React Frontend
-
+**Frontend (Vite):**
 ```powershell
 cd frontend
 npm run dev
 ```
 
-- **Frontend URL:** http://localhost:5173
-- **Application Routes:** `/chat` (default `/` redirect), `/documents`, `/evaluations`, `/evaluations/:runId`
+- **Frontend App:** http://localhost:5173
+- **Backend Health:** http://localhost:8000/health (`{"status":"ok"}`)
+- **Swagger UI Docs:** http://localhost:8000/docs
 
 ---
 
-## 9. API Documentation
+## API Overview
 
-Interactive Swagger docs are served at `/docs`. For complete request/response schemas, see [docs/api_reference.md](./docs/api_reference.md) and [docs/evaluations_api.md](./docs/evaluations_api.md).
+Full request/response schemas are documented in [docs/api_reference.md](./docs/api_reference.md) and [docs/evaluations_api.md](./docs/evaluations_api.md).
 
-### Health & Legacy Single-Turn QA
-
-| Method | Path | Success Status | Description |
+### System & Legacy QA
+| Method | Endpoint | Success | Description |
 | :--- | :--- | :---: | :--- |
-| `GET` | `/health` | `200 OK` | Returns `{"status": "ok"}`. |
-| `POST` | `/chat` | `200 OK` | Legacy single-turn dense retrieval + Gemini QA endpoint returning verified citations and retrieved passages. |
+| `GET` | `/health` | `200` | Service liveness check. |
+| `POST` | `/chat` | `200` | Legacy single-turn dense retrieval QA endpoint. |
 
 ### Document Management (`/documents`)
-
-| Method | Path | Success Status | Description |
+| Method | Endpoint | Success | Description |
 | :--- | :--- | :---: | :--- |
-| `POST` | `/documents` | `202 Accepted` | Multipart upload (`file`, optional `doc_id`, `title`). Validates PDF bytes, persists `pending` record with page count, and queues background ingestion. |
-| `GET` | `/documents` | `200 OK` | Paginated document list (`limit` 1–100, `offset >= 0`, optional `status` filter). |
-| `GET` | `/documents/{doc_id}` | `200 OK` | Full document metadata including `file_path`, `chunk_count`, and persisted `error_message` on failure. |
-| `GET` | `/documents/{doc_id}/status` | `200 OK` | Lightweight ingestion status polling payload (`status`, `page_count`, `chunk_count`, `error_message`). |
-| `DELETE` | `/documents/{doc_id}` | `200 OK` | Deletes Qdrant vectors, PostgreSQL `Document` + cascaded chunks, and managed uploaded PDF files (returns `409 Conflict` while `processing`). |
+| `POST` | `/documents` | `202` | Upload a PDF (`file`, optional `doc_id`, `title`) and queue ingestion. |
+| `GET` | `/documents` | `200` | List documents with pagination (`limit`, `offset`) and `status` filter. |
+| `GET` | `/documents/{doc_id}` | `200` | Get full metadata, chunk count, and any persisted failure `error_message`. |
+| `GET` | `/documents/{doc_id}/status` | `200` | Poll background processing status (`pending`, `processing`, `completed`, `failed`). |
+| `DELETE` | `/documents/{doc_id}` | `200` | Delete document metadata, chunks, Qdrant vectors, and managed PDF file. |
 
-### Conversations & Agentic Chat (`/conversations`)
-
-| Method | Path | Success Status | Description |
+### Conversations & Agent Chat (`/conversations`)
+| Method | Endpoint | Success | Description |
 | :--- | :--- | :---: | :--- |
-| `POST` | `/conversations` | `201 Created` | Creates a new conversation (optional `title`). |
-| `GET` | `/conversations` | `200 OK` | Paginated conversation list ordered by `updated_at DESC`. |
-| `GET` | `/conversations/{conversation_id}` | `200 OK` | Returns metadata and `message_count` for a conversation. |
-| `DELETE` | `/conversations/{conversation_id}` | `200 OK` | Deletes the conversation and cascades its messages and citations. |
-| `GET` | `/conversations/{conversation_id}/messages` | `200 OK` | Chronological paginated message history (`limit` 1–200, `offset >= 0`) with ordered citations and chunk `excerpt` text. |
-| `GET` | `/conversations/{conversation_id}/messages/{message_id}` | `200 OK` | Fetches a single message and its verified citations. |
-| `POST` | `/conversations/{conversation_id}/messages` | `201 Created` | Persists the user message (`role: "user"`, `content`, optional `top_k`, `candidate_k`, `doc_id`, `max_retries`), runs the LangGraph agent + `CitationVerifier`, and stores the assistant response and numbered citations. |
+| `POST` | `/conversations` | `201` | Create a new conversation thread. |
+| `GET` | `/conversations` | `200` | List conversations ordered by most recently updated. |
+| `GET` | `/conversations/{conversation_id}` | `200` | Fetch conversation metadata and message count. |
+| `DELETE` | `/conversations/{conversation_id}` | `200` | Delete a conversation and cascade its messages and citations. |
+| `GET` | `/conversations/{conversation_id}/messages` | `200` | Paginated message history with verified citations and excerpts. |
+| `GET` | `/conversations/{conversation_id}/messages/{message_id}` | `200` | Retrieve a single message and its citations. |
+| `POST` | `/conversations/{conversation_id}/messages` | `201` | Save user message, run the LangGraph agent + verifier, and store reply + citations. |
 
-### Evaluations (`/evaluations`, Read-Only)
-
-Mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) return `405 Method Not Allowed`.
-
-| Method | Path | Success Status | Description |
+### Evaluation Results (`/evaluations`, Read-Only)
+| Method | Endpoint | Success | Description |
 | :--- | :--- | :---: | :--- |
-| `GET` | `/evaluations` | `200 OK` | Paginated list of evaluation runs (`limit` 1–100, `offset >= 0`, optional `status`) without large per-question payloads. |
-| `GET` | `/evaluations/{run_id}` | `200 OK` | Full stored evaluation run including raw `config` and verbatim `metrics`. |
-| `GET` | `/evaluations/{run_id}/summary` | `200 OK` | Normalized Phase 6 (`methods`) or Phase 7 (`pipelines`, `paired_comparison`) summary without `per_question` arrays. |
-| `GET` | `/evaluations/{run_id}/questions` | `200 OK` | Paginated, filterable (`pipeline`, `method`, `is_answerable`) per-question records, or `available: false` when absent. |
+| `GET` | `/evaluations` | `200` | Paginated list of evaluation runs with optional `status` filter. |
+| `GET` | `/evaluations/{run_id}` | `200` | Full stored run metadata, config, and raw metrics JSON. |
+| `GET` | `/evaluations/{run_id}/summary` | `200` | Structured Phase 6 (`methods`) or Phase 7 (`pipelines`, `paired_comparison`) summary. |
+| `GET` | `/evaluations/{run_id}/questions` | `200` | Paginated per-question diagnostics filterable by `pipeline`, `method`, and `is_answerable`. |
 
 ---
 
-## 10. RAG Pipeline
+## How the RAG, Agent & Citation Pipeline Works
 
-### Ingestion (`backend/app/ingestion/`)
-1. **PDF Extraction (`pdf_loader.py`):** Uses PyMuPDF to extract text strictly per 1-based physical PDF page.
-2. **Text Cleaning (`cleaner.py`):** Normalizes whitespace/blank lines, fixes cross-line hyphenation (e.g., `retriev-\nal` → `retrieval`), preserves mathematical/technical notation, and conservatively removes repeated headers/footers across pages.
-3. **Page-Aware Chunking (`chunker.py`):** Splits each cleaned page independently (`chunk_size=500`, `chunk_overlap=75` chars) preferring paragraph and sentence boundaries, generating deterministic `chunk_id` values (`{doc_id}_p{page:04d}_c{idx:04d}_{sha256_prefix}`).
-4. **PostgreSQL & Qdrant Indexing (`pipeline.py`, `embedder.py`, `vector_store.py`):** Persists document metadata and authoritative chunk text in PostgreSQL (`documents`, `document_chunks`), computes normalized 384-dim `BAAI/bge-small-en-v1.5` float32 document embeddings, and upserts deterministic UUIDv5 points into Qdrant (`chunk_id`, `doc_id`, `page`). Failures roll back and clean up partial chunks/vectors while persisting `Document.error_message`.
+### 1. RAG Ingestion & Retrieval
+1. **Ingestion:** Uploaded PDFs are split page-by-page with PyMuPDF, cleaned conservatively, and chunked (`500` chars, `75` overlap) with deterministic `chunk_id`s. PostgreSQL stores all authoritative chunk text, while Qdrant indexes normalized 384-dim `BAAI/bge-small-en-v1.5` embeddings with `{chunk_id, doc_id, page}` metadata.
+2. **Retrieval (`RetrievalDispatcher`):** Supports `bm25`, `dense`, `hybrid` (RRF over top-20 BM25 + top-20 dense candidates), and `hybrid_rerank` (Cross-Encoder rescoring with `cross-encoder/ms-marco-MiniLM-L-6-v2`). Full passage text is always hydrated from PostgreSQL.
 
-### Retrieval & Reranking (`backend/app/retrieval/`)
-`RetrievalDispatcher` exposes four interchangeable strategies (`bm25`, `dense`, `hybrid`, `hybrid_rerank`), all supporting optional `doc_id` filtering and hydrating passage text directly from PostgreSQL:
-- **`bm25`:** Tokenized lexical search over PostgreSQL chunks via `BM25Retriever` (`rank-bm25`).
-- **`dense`:** Query embedding prefixed with `"Represent this sentence for searching relevant passages: "` (`BAAI/bge-small-en-v1.5`) searched against Qdrant.
-- **`hybrid`:** Independently retrieves `candidate_k=20` from BM25 and dense search, then merges via RRF (`score = sum(1 / (60 + rank_r))`).
-- **`hybrid_rerank`:** Passes `hybrid` candidates to `CrossEncoderReranker` (`cross-encoder/ms-marco-MiniLM-L-6-v2`) to produce the final `top_k` ranking.
+### 2. LangGraph Agent Workflow
+1. **Retrieve:** Runs `hybrid_rerank` retrieval and appends results to the session's `retrieved_chunk_pool`.
+2. **Grade Evidence:** Gemini inspects retrieved chunks and returns `sufficient` or `insufficient` along with accepted chunk IDs (no hard-coded score threshold).
+3. **Rewrite & Retry:** On insufficient evidence, Gemini rewrites the search query—skipping normalized duplicates—up to `max_retries=2`. If evidence stays insufficient, the agent abstains instead of guessing.
+4. **Generate:** Produces an answer strictly from accepted passages while preserving the original question and recent conversation history.
 
----
-
-## 11. Agent Workflow
-
-Implemented in `backend/app/agent/` using LangGraph `StateGraph`:
-
-1. **`retrieve` node:** Executes `RetrievalDispatcher.retrieve(method="hybrid_rerank")` for `current_query`, updates `current_passages`, and accumulates all seen passages into `retrieved_chunk_pool`.
-2. **`grade_evidence` node:** Calls `EvidenceGrader` (Gemini structured JSON output) to judge whether `current_passages` contain `sufficient` or `insufficient` evidence for `original_question`, selecting `accepted_passages` strictly by verified chunk ID. No hard-coded score threshold is used for semantic sufficiency, and grading failures never silently pass as sufficient.
-3. **Conditional routing (`route_after_grading`):**
-   - If `evidence_grade == "sufficient"` and `accepted_passages` is non-empty → **`generate`**.
-   - Else if `retry_count < max_retries` (default `max_retries=2`) → **`rewrite_query`**.
-   - Else → **`abstain`**.
-4. **`rewrite_query` node:** Generates an alternative search query from `original_question`, `query_history`, and `grade_reason`, incrementing `retry_count`. Normalized duplicate queries terminate early via **`abstain`**.
-5. **`generate` → `verify_citations`:** Generates a grounded answer solely from `accepted_passages` (preserving `original_question` + bounded recent conversation context) and runs `CitationVerifier` before completing.
+### 3. Citation Verification
+Before returning an assistant response, `CitationVerifier` checks every `[N]` reference against the supplied passages and `retrieved_chunk_pool`, ensuring exact `chunk_id`, `doc_id`, `document_title`, and 1-based `page` provenance. Out-of-range or mismatched citations are stripped, uncited non-abstention answers trigger abstention (`fail_on_uncited=True`), and verified citations are saved in PostgreSQL with `excerpt` text from `DocumentChunk.text`.
 
 ---
 
-## 12. Citation System
+## Evaluation & Benchmark Results
 
-`CitationVerifier` (`backend/app/citations/verifier.py`) enforces strict retrieval provenance on both agentic and non-agent answers:
-- Extracts inline bracket references (`[1]`, `[2]`, `[1, 2]`) and maps them strictly to the positional indices of `supplied_passages`.
-- Verifies that every cited `chunk_id` exists in the current query's `retrieved_chunk_pool` and matches its original `doc_id`, `document_title`, and 1-based `page`.
-- Strips invalid, out-of-range, or metadata-mismatched references and deduplicates valid citations while preserving order of appearance.
-- Flags non-abstention answers with zero valid citations (`uncited_answer_flagged`) and forces `abstained_by_verifier` abstention when `fail_on_uncited=True`.
-- Explicitly tracks `provenance_valid` separately from semantic faithfulness (`semantic_faithfulness_checked: False`).
-- Persists numbered citations in PostgreSQL (`citations.citation_number`, unique per `(message_id, citation_number)`) and serves supporting `excerpt` text from `DocumentChunk.text` in conversation API responses.
+All benchmarks run against an internal **9-paper, 2,008-chunk corpus** (`52` questions: `45` answerable with `71` manually audited chunk judgments, plus `7` unanswerable questions).
 
----
+### Phase 6: Retrieval Baseline Comparison
+Measured offline (`top_k=10`, `candidate_k=20`, zero Gemini calls) in run `phase6_baseline` ([docs/evaluation_report.md](./docs/evaluation_report.md)):
 
-## 13. Evaluation and Metrics
+| Method | Recall@5 | Recall@10 | Hit@10 | MRR@10 | Mean Latency (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `bm25` | 0.6426 | 0.7426 | 0.8667 | 0.6203 | 19.83 |
+| `dense` | 0.6481 | 0.7704 | 0.8889 | 0.5702 | 46.56 |
+| `hybrid` | 0.6852 | 0.7185 | 0.8444 | 0.6289 | 59.17 |
+| `hybrid_rerank` | **0.7481** | **0.8333** | **0.9556** | **0.6331** | 590.96 |
 
-RetrieveIQ includes an internal **9-paper, 2,008-chunk benchmark** (`backend/data/papers/`) with **52 verified questions** (`45` answerable across `71` manually audited chunk relevance judgments in `benchmark_qrels.json`, plus `7` unanswerable questions).
+### Phase 7: Single-Pass Baseline vs. LangGraph Agent
+Evaluated across all `52/52` completed questions using `hybrid_rerank` + `gemini-2.5-flash` in run `phase7_agent_vs_baseline_retry1` ([docs/agent_evaluation_report.md](./docs/agent_evaluation_report.md)):
 
-### Phase 6 — Retrieval Method Evaluation
-Evaluates `bm25`, `dense`, `hybrid`, and `hybrid_rerank` offline (zero Gemini calls, `top_k=10`, `candidate_k=20`, `repetitions=3`, warm-up isolated) in `backend/app/evaluation/runner.py`. Recorded baseline run `phase6_baseline` (`89074588-26e0-433a-81e7-2f5729ded78e`, see [docs/evaluation_report.md](./docs/evaluation_report.md)):
-
-| Method | Recall@5 | Recall@10 | Hit@5 | Hit@10 | MRR@10 | Mean Latency (ms) | P95 Latency (ms) |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| `bm25` | 0.6426 | 0.7426 | 0.7556 | 0.8667 | 0.6203 | 19.83 | 28.54 |
-| `dense` | 0.6481 | 0.7704 | 0.7556 | 0.8889 | 0.5702 | 46.56 | 69.26 |
-| `hybrid` | 0.6852 | 0.7185 | 0.8000 | 0.8444 | 0.6289 | 59.17 | 81.58 |
-| `hybrid_rerank` | **0.7481** | **0.8333** | **0.8222** | **0.9556** | **0.6331** | 590.96 | 904.97 |
-
-### Phase 7 — Agent vs. No-Agent Evaluation
-Compares single-pass `hybrid_rerank` (`no_agent`) against the LangGraph agent (`agent`, `max_retries=2`, `gemini-2.5-flash`) across all `52` questions (`backend/app/evaluation/agent_eval.py`). Recorded completed run `phase7_agent_vs_baseline_retry1` (`e3fc848a-7be7-47c3-a09f-e985631a8386`, `52/52` successful, see [docs/agent_evaluation_report.md](./docs/agent_evaluation_report.md)):
-
-| Metric | No-Agent (`no_agent`) | Agent (`agent`) |
+| Metric | No-Agent | LangGraph Agent |
 | :--- | :---: | :---: |
-| Recall@10 (final attempt) | 0.8333 | **0.8444** |
-| Full-Pool Recall (all attempts) | — | **0.8667** |
-| MRR@10 | **0.6331** | 0.6206 |
-| Answer Token F1 (all / answered only) | 0.4673 / 0.4779 | **0.4682 / 0.5016** |
-| Valid Citation Rate (provenance) | 1.0000 | 1.0000 |
+| Recall@10 (final attempt / full pool) | 0.8333 / — | **0.8444** / **0.8667** |
+| Answer Token F1 (answered only) | 0.4779 | **0.5016** |
 | Citation Page Precision | 0.6752 | **0.8358** |
 | Citation Qrels Chunk Precision | 0.4701 | **0.7463** |
 | Unanswerable Abstention Rate (`7/7`) | 1.0000 | 1.0000 |
-| Abstention F1 / Accuracy | **0.9333 / 0.9808** | 0.8235 / 0.9423 |
-| Avg / P95 Latency (ms) | **3716.59 / 6366.77** | 9313.13 / 18774.19 |
-| Avg Gemini Calls / Query | **1.08** | 2.85 |
+| Abstention F1 | **0.9333** | 0.8235 |
+| Avg Latency (ms) | **3716.59** | 9313.13 |
 
 ---
 
-## 14. Testing
+## Testing
 
-### Backend Tests (`unittest`)
-
-Backend unit and API tests use Python's standard `unittest` runner inside `.venv`:
-
+**Backend (`unittest`):**
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s backend/tests -p "test_*.py"
 ```
 
-Validate the Phase 1 benchmark corpus and schema:
-
+**Benchmark Corpus Validation:**
 ```powershell
 .\.venv\Scripts\python.exe backend\scripts\validate_benchmark.py
 ```
 
-### Frontend Tests, Lint, and Build
-
+**Frontend (Vitest, ESLint & Build):**
 ```powershell
 cd frontend
-npm run test     # Vitest + React Testing Library
-npm run lint     # ESLint
-npm run build    # TypeScript check (tsc -b) + Vite production build
+npm run test
+npm run lint
+npm run build
 ```
 
 ---
 
-## 15. Known Limitations and Future Improvements
+## Known Limitations & Future Improvements
 
-### Current Codebase Limitations
-- **Guest-User Authentication Placeholder:** Database ownership foreign keys (`Conversation.user_id`) exist, but API endpoints currently scope requests to a shared guest account (`guest@retrieveiq.local` in `backend/app/services/conversations.py`) without login, JWT/session auth, or multi-tenant isolation.
-- **In-Process Background Ingestion:** Uploaded PDFs run via FastAPI `BackgroundTasks` with an in-memory lock (`_ACTIVE_INGESTION_DOC_IDS`) rather than a distributed task queue; terminating the FastAPI process mid-ingestion leaves that job in `processing`.
-- **In-Memory BM25 & CPU Model Inference:** `BM25Retriever` builds its lexical index in memory from PostgreSQL chunks, and local CPU inference for `BAAI/bge-small-en-v1.5` and `cross-encoder/ms-marco-MiniLM-L-6-v2` yields ~590 ms steady-state latency per `hybrid_rerank` call.
-- **Provenance vs. Semantic Entailment:** `CitationVerifier` verifies that cited chunk IDs and page numbers came strictly from retrieved context, not whether the generated prose semantically entails every cited sentence (LLM-as-judge evaluation is offline-only and optional).
-- **Text Excerpt Inspection Only:** The UI Citation Inspector displays extracted chunk excerpts and metadata (`document_title`, `page`, `doc_id`, `chunk_id`) rather than rendering original PDF page previews.
-- **Internal Benchmark Scale:** Recorded Phase 6/7 metrics evaluate a curated 9-paper, 2,008-chunk corpus with single-page audited qrels.
+### Current Limitations
+- **Guest Authentication:** Conversations currently map to a shared guest user (`guest@retrieveiq.local`) rather than per-user login/JWT auth.
+- **In-Process Ingestion Tasks:** Uploads run via FastAPI `BackgroundTasks`; restarting the server mid-ingestion can leave a job stuck in `processing`.
+- **CPU Inference & In-Memory BM25:** Local CPU embedding/cross-encoder inference (~590 ms per `hybrid_rerank` query) and an in-memory BM25 index target moderate corpus sizes.
+- **Text Excerpts Instead of PDF Rendering:** The Citation Inspector displays chunk text and page metadata rather than rendering interactive PDF pages.
+- **Provenance vs. Faithfulness:** `CitationVerifier` validates retrieval provenance (`chunk_id`, `doc_id`, `page`), not semantic entailment.
 
 ### Planned Improvements
-- User authentication (JWT/OAuth + password hashing) and per-user document/conversation access control.
-- Dedicated background worker queue (e.g., Celery / ARQ / Redis) for durable document ingestion retries across restarts.
-- Inline PDF page viewer synchronized to cited page numbers and highlighted excerpts.
-- Incremental BM25 index updates and optional GPU inference support.
-- Streaming assistant token delivery via Server-Sent Events (SSE).
+- JWT/OAuth user authentication and per-user document isolation.
+- External task queue (Celery / ARQ + Redis) for resilient background ingestion.
+- Synchronized in-browser PDF page viewer with highlighted source passages.
+- Incremental BM25 indexing and SSE token streaming for chat responses.
 
 ---
 
-## 16. Author
+## Author
 
 - **GitHub:** [https://github.com/mahiag17](https://github.com/mahiag17)
