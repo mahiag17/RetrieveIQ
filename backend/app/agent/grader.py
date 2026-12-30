@@ -98,9 +98,6 @@ def parse_grading_response(
             "Grader marked evidence 'sufficient' without any valid candidate chunk_id."
         )
 
-    if grade == "insufficient":
-        selected_ids = []
-
     return {
         "grade": grade,
         "reason": reason.strip(),

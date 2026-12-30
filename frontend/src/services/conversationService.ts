@@ -110,6 +110,20 @@ export function sendMessage(
   if (payload.max_retries !== undefined && payload.max_retries !== null) {
     requestBody.max_retries = payload.max_retries;
   }
+  if (
+    payload.client_message_id !== undefined &&
+    payload.client_message_id !== null &&
+    payload.client_message_id.trim()
+  ) {
+    requestBody.client_message_id = payload.client_message_id.trim();
+  }
+  if (
+    payload.retry_message_id !== undefined &&
+    payload.retry_message_id !== null &&
+    payload.retry_message_id.trim()
+  ) {
+    requestBody.retry_message_id = payload.retry_message_id.trim();
+  }
 
   return apiPost<ConversationTurnResponse>(
     `/conversations/${encodeURIComponent(conversationId)}/messages`,

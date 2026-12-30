@@ -28,12 +28,35 @@ function isLikelyAbstentionText(content: string): boolean {
   );
 }
 
-function formatMessageTime(iso: string): string {
+function formatMessageTime(
+  iso: string | null | undefined,
+  now: Date = new Date(),
+): string {
+  if (!iso) {
+    return "";
+  }
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) {
     return "";
   }
-  return parsed.toLocaleTimeString(undefined, {
+
+  const isSameDay =
+    parsed.getFullYear() === now.getFullYear() &&
+    parsed.getMonth() === now.getMonth() &&
+    parsed.getDate() === now.getDate();
+
+  if (isSameDay) {
+    return parsed.toLocaleTimeString(undefined, {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  const includeYear = parsed.getFullYear() !== now.getFullYear();
+  return parsed.toLocaleString(undefined, {
+    ...(includeYear ? { year: "numeric" } : {}),
+    month: "short",
+    day: "numeric",
     hour: "2-digit",
     minute: "2-digit",
   });
@@ -99,6 +122,10 @@ export function MessageBubble({
       (message.citations.length === 0 &&
         isLikelyAbstentionText(message.content)));
   const timestamp = formatMessageTime(message.created_at);
+  const fullTimestampTitle = (() => {
+    const parsed = new Date(message.created_at);
+    return Number.isNaN(parsed.getTime()) ? undefined : parsed.toLocaleString();
+  })();
 
   if (isUser) {
     return (
@@ -106,7 +133,11 @@ export function MessageBubble({
         <div className="max-w-[85%] rounded-lg border border-indigo-200 bg-indigo-600 px-4 py-3 text-white shadow-xs sm:max-w-[75%]">
           <div className="mb-1 flex items-center justify-between gap-4 text-[11px] text-indigo-100">
             <span className="font-medium">You</span>
-            {timestamp && <span className="tabular-nums">{timestamp}</span>}
+            {timestamp && (
+              <span className="tabular-nums" title={fullTimestampTitle}>
+                {timestamp}
+              </span>
+            )}
           </div>
           <p className="whitespace-pre-wrap text-sm leading-relaxed">
             {message.content}
@@ -141,7 +172,10 @@ export function MessageBubble({
             ) : null}
           </div>
           {timestamp && (
-            <span className="text-[11px] tabular-nums text-slate-400">
+            <span
+              className="text-[11px] tabular-nums text-slate-400"
+              title={fullTimestampTitle}
+            >
               {timestamp}
             </span>
           )}

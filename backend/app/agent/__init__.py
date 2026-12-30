@@ -1,5 +1,11 @@
 """LangGraph agent workflow components for RetrieveIQ Phase 7."""
 
+from app.agent.coverage import (
+    CoverageResult,
+    check_subtopic_coverage,
+    extract_current_question,
+    extract_question_subtopics,
+)
 from app.agent.grader import (
     BaseEvidenceGrader,
     EvidenceGradingResult,
@@ -17,6 +23,7 @@ from app.agent.graph import (
 )
 from app.agent.nodes import (
     AgentNodeError,
+    accumulate_passages,
     make_generate_node,
     make_grade_node,
     make_retrieve_node,
@@ -34,6 +41,7 @@ from app.agent.state import (
     DEFAULT_AGENT_CANDIDATE_K,
     DEFAULT_AGENT_METHOD,
     DEFAULT_AGENT_TOP_K,
+    DEFAULT_MAX_ACCUMULATED_EVIDENCE,
     DEFAULT_MAX_RETRIES,
     AgentState,
     EvidenceGrade,
@@ -45,10 +53,12 @@ __all__ = [
     "AgentState",
     "BaseEvidenceGrader",
     "BaseQueryRewriter",
+    "CoverageResult",
     "DEFAULT_ABSTENTION_ANSWER",
     "DEFAULT_AGENT_CANDIDATE_K",
     "DEFAULT_AGENT_METHOD",
     "DEFAULT_AGENT_TOP_K",
+    "DEFAULT_MAX_ACCUMULATED_EVIDENCE",
     "DEFAULT_MAX_RETRIES",
     "EvidenceGrade",
     "EvidenceGradingResult",
@@ -56,10 +66,14 @@ __all__ = [
     "GeminiQueryRewriter",
     "GradingError",
     "RewriterError",
+    "accumulate_passages",
     "build_agent_graph",
+    "check_subtopic_coverage",
     "create_agent_workflow",
     "create_initial_state",
     "default_abstain_node",
+    "extract_current_question",
+    "extract_question_subtopics",
     "make_generate_node",
     "make_grade_node",
     "make_retrieve_node",

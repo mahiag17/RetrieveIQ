@@ -16,12 +16,14 @@ from app.agent import (  # noqa: E402
     DEFAULT_AGENT_CANDIDATE_K,
     DEFAULT_AGENT_METHOD,
     DEFAULT_AGENT_TOP_K,
+    DEFAULT_MAX_ACCUMULATED_EVIDENCE,
     DEFAULT_MAX_RETRIES,
     build_agent_graph,
     create_initial_state,
     route_after_grading,
     route_after_rewrite,
 )
+from app.retrieval.hybrid import DEFAULT_CANDIDATE_K  # noqa: E402
 
 
 def _passage(cid: str, doc_id: str = "dpr", page: int = 3, score: float = 2.0) -> dict[str, Any]:
@@ -42,14 +44,32 @@ class TestAgentStateAndGraph(unittest.TestCase):
         self.assertEqual(state["current_query"], "What is LoRA?")
         self.assertEqual(state["doc_id"], "lora")
         self.assertEqual(state["retrieval_method"], DEFAULT_AGENT_METHOD)
-        self.assertEqual(state["top_k"], DEFAULT_AGENT_TOP_K)
-        self.assertEqual(state["candidate_k"], DEFAULT_AGENT_CANDIDATE_K)
+        self.assertEqual(DEFAULT_AGENT_TOP_K, 10)
+        self.assertEqual(state["top_k"], 10)
+        self.assertEqual(DEFAULT_AGENT_CANDIDATE_K, 40)
+        self.assertEqual(state["candidate_k"], 40)
+        self.assertEqual(DEFAULT_MAX_ACCUMULATED_EVIDENCE, 24)
+        self.assertEqual(DEFAULT_CANDIDATE_K, 20)
         self.assertEqual(state["retry_count"], 0)
         self.assertEqual(state["max_retries"], DEFAULT_MAX_RETRIES)
+        self.assertEqual(state["missing_subtopics"], [])
         self.assertEqual(state["current_passages"], [])
+        self.assertEqual(state["accumulated_passages"], [])
         self.assertEqual(state["retrieved_chunk_pool"], {})
         self.assertEqual(state["accepted_passages"], [])
         self.assertFalse(state["abstained"])
+
+        from unittest.mock import patch
+        from types import SimpleNamespace
+
+        with patch(
+            "app.agent.state.get_settings",
+            return_value=SimpleNamespace(retrieval_max_top_k=4),
+        ):
+            capped = create_initial_state("What is LoRA?")
+            self.assertEqual(capped["top_k"], 4)
+            with self.assertRaises(ValueError):
+                create_initial_state("What is LoRA?", top_k=5)
 
         for bad_q in ("", "   ", None):
             with self.assertRaises(ValueError):

@@ -636,11 +636,253 @@ class TestConversationAgentAPI(unittest.TestCase):
             {"role": "user", "content": "   "},
             {"role": "user", "content": "Valid", "top_k": True},
             {"role": "user", "content": "Valid", "max_retries": 5},
+            {"role": "user", "content": "Valid", "client_message_id": "   "},
         ):
             self.assertEqual(
                 client.post(f"/conversations/{cid}/messages", json=bad).status_code,
                 422,
             )
+
+    def test_idempotent_retry_with_client_message_id_prevents_duplicates(self) -> None:
+        """Verify retries after 503 or lost 201 reuse user row, while distinct IDs allow repeated text."""
+        p_attn = self.passages["attn"]
+
+        # 1. Simulate first attempt failing 503 in grader after user message commits,
+        #    then retry with the SAME client_message_id succeeding.
+        class _FailOnceGrader(BaseEvidenceGrader):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def grade(self, question: str, passages: Sequence[RetrievedPassage]) -> EvidenceGradingResult:
+                self.calls += 1
+                if self.calls == 1:
+                    raise GradingError("Evidence grader LLM call failed: status=503")
+                return EvidenceGradingResult(
+                    grade="sufficient",
+                    reason="OK",
+                    relevant_chunk_ids=[p["chunk_id"] for p in passages],
+                )
+
+        llm = _FakeLLM(answer="Self-attention connects all positions [1].")
+        client = self._make_client(
+            dispatcher=_FakeDispatcher({"What is self-attention?": [p_attn]}),
+            grader=_FailOnceGrader(),
+            llm=llm,
+        )
+        cid = client.post("/conversations", json={"title": "Idempotency Thread"}).json()["id"]
+
+        first_resp = client.post(
+            f"/conversations/{cid}/messages",
+            json={
+                "role": "user",
+                "content": "What is self-attention?",
+                "client_message_id": "cmsg-retry-1",
+            },
+        )
+        self.assertEqual(first_resp.status_code, 503)
+
+        retry_resp = client.post(
+            f"/conversations/{cid}/messages",
+            json={
+                "role": "user",
+                "content": "What is self-attention?",
+                "client_message_id": "cmsg-retry-1",
+            },
+        )
+        self.assertEqual(retry_resp.status_code, 201)
+        self.assertEqual(len(llm.calls), 1)
+
+        # Replay of completed turn with SAME client_message_id returns existing turn without calling LLM again.
+        replay_resp = client.post(
+            f"/conversations/{cid}/messages",
+            json={
+                "role": "user",
+                "content": "What is self-attention?",
+                "client_message_id": "cmsg-retry-1",
+            },
+        )
+        self.assertEqual(replay_resp.status_code, 201)
+        self.assertEqual(
+            replay_resp.json()["assistant_message"]["id"],
+            retry_resp.json()["assistant_message"]["id"],
+        )
+        self.assertEqual(len(llm.calls), 1)
+
+        # Asking the SAME question text intentionally with a NEW client_message_id persists a new turn.
+        second_ask = client.post(
+            f"/conversations/{cid}/messages",
+            json={
+                "role": "user",
+                "content": "What is self-attention?",
+                "client_message_id": "cmsg-distinct-2",
+            },
+        )
+        self.assertEqual(second_ask.status_code, 201)
+        self.assertEqual(len(llm.calls), 2)
+
+        hist = client.get(f"/conversations/{cid}/messages").json()
+        self.assertEqual(hist["total"], 4)
+        self.assertEqual([m["role"] for m in hist["items"]], ["user", "assistant", "user", "assistant"])
+
+    def test_pre_commit_database_error_rolls_back_and_returns_503(self) -> None:
+        """Verify SQLAlchemyError during prior_messages query rolls back and returns HTTP 503."""
+        app = create_app()
+        session = self.SessionFactory()
+
+        def _override_db():
+            try:
+                yield session
+            except Exception:
+                session.rollback()
+                raise
+
+        app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[get_retrieval_dispatcher] = lambda: _FakeDispatcher({})
+        app.dependency_overrides[get_evidence_grader] = lambda: _FakeGrader()
+        app.dependency_overrides[get_query_rewriter] = lambda: _FakeRewriter()
+        app.dependency_overrides[get_llm] = lambda: _FakeLLM()
+        app.dependency_overrides[get_citation_verifier] = lambda: CitationVerifier()
+        client = TestClient(app)
+
+        try:
+            convo_id = client.post("/conversations").json()["id"]
+            orig_execute = session.execute
+            calls = {"n": 0}
+
+            def fail_prior_messages(stmt, *args, **kwargs):
+                calls["n"] += 1
+                if "ORDER BY messages.created_at DESC" in str(stmt):
+                    raise OperationalError("stmt", {}, Exception("simulated connection drop"))
+                return orig_execute(stmt, *args, **kwargs)
+
+            with patch.object(session, "execute", side_effect=fail_prior_messages):
+                with patch.object(session, "rollback", wraps=session.rollback) as mock_rb:
+                    resp = client.post(
+                        f"/conversations/{convo_id}/messages",
+                        json={"role": "user", "content": "Trigger pre-commit failure"},
+                    )
+                    self.assertEqual(resp.status_code, 503)
+                    mock_rb.assert_called()
+        finally:
+            session.close()
+
+    def test_retry_message_id_supports_legacy_completed_and_invalid_targets(self) -> None:
+        """Verify retry_message_id handles legacy NULL keys, client_id turns, completed replay, and rejections."""
+        p_attn = self.passages["attn"]
+        llm = _FakeLLM(answer="Recovered via retry_message_id [1].")
+        client = self._make_client(
+            dispatcher=_FakeDispatcher(
+                {
+                    "Legacy question": [p_attn],
+                    "With client id": [p_attn],
+                }
+            ),
+            llm=llm,
+        )
+        cid_1 = client.post("/conversations", json={"title": "Legacy Thread"}).json()["id"]
+        cid_2 = client.post("/conversations", json={"title": "Other Thread"}).json()["id"]
+
+        # Seed a legacy pre-migration unanswered user message (client_message_id = None)
+        with self.SessionFactory() as db:
+            legacy_user = Message(
+                conversation_id=uuid.UUID(cid_1),
+                role="user",
+                content="Legacy question",
+                client_message_id=None,
+            )
+            db.add(legacy_user)
+            db.commit()
+            db.refresh(legacy_user)
+            legacy_id = str(legacy_user.id)
+
+        # Retry legacy message by retry_message_id -> generates reply without duplicating user row
+        retry_legacy = client.post(
+            f"/conversations/{cid_1}/messages",
+            json={
+                "role": "user",
+                "content": "Legacy question",
+                "retry_message_id": legacy_id,
+            },
+        )
+        self.assertEqual(retry_legacy.status_code, 201)
+        self.assertEqual(retry_legacy.json()["user_message"]["id"], legacy_id)
+        self.assertEqual(len(llm.calls), 1)
+        asst_id = retry_legacy.json()["assistant_message"]["id"]
+
+        # Retrying an already-completed message via retry_message_id returns existing turn without calling LLM
+        replay_completed = client.post(
+            f"/conversations/{cid_1}/messages",
+            json={
+                "role": "user",
+                "content": "Legacy question",
+                "retry_message_id": legacy_id,
+            },
+        )
+        self.assertEqual(replay_completed.status_code, 201)
+        self.assertEqual(replay_completed.json()["assistant_message"]["id"], asst_id)
+        self.assertEqual(len(llm.calls), 1)
+
+        # Reject assistant message ID -> 422
+        bad_role = client.post(
+            f"/conversations/{cid_1}/messages",
+            json={
+                "role": "user",
+                "content": "Legacy question",
+                "retry_message_id": asst_id,
+            },
+        )
+        self.assertEqual(bad_role.status_code, 422)
+
+        # Reject message ID belonging to another conversation or unknown UUID -> 404
+        cross_convo = client.post(
+            f"/conversations/{cid_2}/messages",
+            json={
+                "role": "user",
+                "content": "Legacy question",
+                "retry_message_id": legacy_id,
+            },
+        )
+        self.assertEqual(cross_convo.status_code, 404)
+        missing_uuid = client.post(
+            f"/conversations/{cid_1}/messages",
+            json={
+                "role": "user",
+                "content": "Legacy question",
+                "retry_message_id": str(uuid.uuid4()),
+            },
+        )
+        self.assertEqual(missing_uuid.status_code, 404)
+
+        # Unanswered message WITH client_message_id retried via both retry_message_id & client_message_id
+        with self.SessionFactory() as db:
+            cid_user = Message(
+                conversation_id=uuid.UUID(cid_2),
+                role="user",
+                content="With client id",
+                client_message_id="cmsg-existing-1",
+            )
+            db.add(cid_user)
+            db.commit()
+            db.refresh(cid_user)
+            cid_user_id = str(cid_user.id)
+
+        retry_with_cid = client.post(
+            f"/conversations/{cid_2}/messages",
+            json={
+                "role": "user",
+                "content": "With client id",
+                "client_message_id": "cmsg-existing-1",
+                "retry_message_id": cid_user_id,
+            },
+        )
+        self.assertEqual(retry_with_cid.status_code, 201)
+        self.assertEqual(retry_with_cid.json()["user_message"]["id"], cid_user_id)
+        self.assertEqual(len(llm.calls), 2)
+
+        hist_1 = client.get(f"/conversations/{cid_1}/messages").json()
+        self.assertEqual([m["role"] for m in hist_1["items"]], ["user", "assistant"])
+        hist_2 = client.get(f"/conversations/{cid_2}/messages").json()
+        self.assertEqual([m["role"] for m in hist_2["items"]], ["user", "assistant"])
 
 
 if __name__ == "__main__":

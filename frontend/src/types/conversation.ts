@@ -44,6 +44,7 @@ export interface Message {
   conversation_id: string;
   role: MessageRole;
   content: string;
+  client_message_id?: string | null;
   citations: MessageCitation[];
   created_at: string;
 }
@@ -63,6 +64,8 @@ export interface ConversationTurnRequest {
   candidate_k?: number | null;
   doc_id?: string | null;
   max_retries?: number | null;
+  client_message_id?: string | null;
+  retry_message_id?: string | null;
 }
 
 export interface ConversationTurnResponse {

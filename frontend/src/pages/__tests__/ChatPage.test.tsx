@@ -423,4 +423,479 @@ describe("ChatPage", () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it("displays latest messages when total > 50 and preserves newly saved question after 503", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(conversationService, "listConversations").mockResolvedValue({
+      items: [CONVO_1],
+      total: 1,
+      limit: 20,
+      offset: 0,
+    });
+
+    const olderSummaryPage: Message[] = Array.from({ length: 50 }, (_, idx) => ({
+      id: `old-${idx + 1}`,
+      conversation_id: CONVO_1.id,
+      role: idx % 2 === 0 ? "user" : "assistant",
+      content: `Old message #${idx + 1}`,
+      citations: [],
+      created_at: "2026-12-27T08:00:00Z",
+    }));
+
+    const tailBeforeSend: Message[] = [
+      ...Array.from({ length: 49 }, (_, idx) => ({
+        id: `tail-${idx + 6}`,
+        conversation_id: CONVO_1.id,
+        role: (idx % 2 === 0 ? "user" : "assistant") as "user" | "assistant",
+        content: `Tail message #${idx + 6}`,
+        citations: [],
+        created_at: "2026-12-27T08:30:00Z",
+      })),
+      {
+        id: "msg-55",
+        conversation_id: CONVO_1.id,
+        role: "assistant",
+        content: "Latest persisted reply #55",
+        citations: [],
+        created_at: "2026-12-27T08:55:00Z",
+      },
+    ];
+
+    const tailAfter503: Message[] = [
+      ...tailBeforeSend.slice(1),
+      {
+        id: "msg-56-saved",
+        conversation_id: CONVO_1.id,
+        role: "user",
+        content: "Saved question #56 after 503",
+        citations: [],
+        created_at: "2026-12-27T09:00:00Z",
+      },
+    ];
+
+    const listMessagesSpy = vi
+      .spyOn(conversationService, "listMessages")
+      // Initial tail-window probe (offset 0) -> total 55
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_1.id,
+        items: olderSummaryPage,
+        total: 55,
+        limit: 50,
+        offset: 0,
+      })
+      // Tail fetch (offset 5)
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_1.id,
+        items: tailBeforeSend,
+        total: 55,
+        limit: 50,
+        offset: 5,
+      })
+      // Post-503 sync probe (offset 0) -> total 56
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_1.id,
+        items: olderSummaryPage,
+        total: 56,
+        limit: 50,
+        offset: 0,
+      })
+      // Post-503 tail fetch (offset 6)
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_1.id,
+        items: tailAfter503,
+        total: 56,
+        limit: 50,
+        offset: 6,
+      });
+
+    vi.spyOn(conversationService, "sendMessage").mockRejectedValueOnce(
+      new ApiClientError("Service busy", { status: 503 }),
+    );
+
+    render(
+      <MemoryRouter initialEntries={[`/chat?conversation=${CONVO_1.id}`]}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText("Latest persisted reply #55"),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Old message #1")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /load older messages/i }),
+    ).toBeInTheDocument();
+
+    const input = screen.getByLabelText("Ask a research question");
+    await user.type(input, "Saved question #56 after 503");
+    await user.click(screen.getByRole("button", { name: /send/i }));
+
+    expect(
+      await screen.findByText(/your question was saved, but the assistant reply/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Saved question #56 after 503"),
+    ).toBeInTheDocument();
+    expect(listMessagesSpy).toHaveBeenCalledWith(
+      CONVO_1.id,
+      expect.objectContaining({ limit: 50, offset: 6 }),
+    );
+  });
+
+  it("restores draft and does not claim saved when pre-commit 503 or history sync fails, and reuses client_message_id", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(conversationService, "listConversations").mockResolvedValue({
+      items: [CONVO_2],
+      total: 1,
+      limit: 20,
+      offset: 0,
+    });
+    vi.spyOn(conversationService, "listMessages")
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_2.id,
+        items: [],
+        total: 0,
+        limit: 50,
+        offset: 0,
+      })
+      // Post-503 sync returns empty list -> question was NOT saved in DB!
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_2.id,
+        items: [],
+        total: 0,
+        limit: 50,
+        offset: 0,
+      })
+      // Next error has history sync fail altogether
+      .mockRejectedValueOnce(new Error("History sync network failure"));
+
+    const sendSpy = vi
+      .spyOn(conversationService, "sendMessage")
+      .mockRejectedValueOnce(
+        new ApiClientError("Database unavailable", { status: 503 }),
+      )
+      .mockRejectedValueOnce(
+        new ApiClientError("Gateway timeout", { status: 502 }),
+      )
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_2.id,
+        user_message: {
+          id: "msg-u-recovered",
+          conversation_id: CONVO_2.id,
+          role: "user",
+          content: "Unsaved question to retry",
+          citations: [],
+          created_at: "2026-12-27T11:00:00Z",
+        },
+        assistant_message: {
+          id: "msg-a-recovered",
+          conversation_id: CONVO_2.id,
+          role: "assistant",
+          content: "Recovered reply [1].",
+          citations: [SAMPLE_CIT],
+          created_at: "2026-12-27T11:00:02Z",
+        },
+        citations: [SAMPLE_CIT],
+        abstained: false,
+        retrieval_attempts: 1,
+        retry_count: 0,
+        evidence_grade: "sufficient",
+        verification_is_valid: true,
+      });
+
+    renderChatPage();
+    await user.click(await screen.findByRole("button", { name: /^lora fine-tuning/i }));
+
+    const input = screen.getByLabelText(
+      "Ask a research question",
+    ) as HTMLTextAreaElement;
+    await user.type(input, "Unsaved question to retry");
+    await user.click(screen.getByRole("button", { name: /send/i }));
+
+    expect(
+      await screen.findByText(/your question was not saved/i),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText(/your question was saved/i),
+    ).not.toBeInTheDocument();
+    expect(input.value).toBe("Unsaved question to retry");
+    expect(
+      screen.queryByText("Unsaved question to retry", { selector: "p" }),
+    ).not.toBeInTheDocument();
+
+    const firstClientId = sendSpy.mock.calls[0][1].client_message_id;
+    expect(firstClientId).toBeTruthy();
+
+    // Retry while draft still has restored question -> triggers history sync failure path
+    await user.click(screen.getByRole("button", { name: /send/i }));
+    expect(
+      await screen.findByText(/conversation history could not be synced/i),
+    ).toBeInTheDocument();
+    expect(input.value).toBe("Unsaved question to retry");
+    expect(
+      screen.queryByText("Unsaved question to retry", { selector: "p" }),
+    ).not.toBeInTheDocument();
+    expect(sendSpy.mock.calls[1][1].client_message_id).toBe(firstClientId);
+
+    // Retry again -> succeeds cleanly with same client_message_id and single persisted user message
+    await user.click(screen.getByRole("button", { name: /send/i }));
+    expect(await screen.findByText(/Recovered reply/i)).toBeInTheDocument();
+    expect(sendSpy.mock.calls[2][1].client_message_id).toBe(firstClientId);
+    expect(screen.getAllByText("Unsaved question to retry")).toHaveLength(1);
+  });
+
+  it("retries assistant generation for an already-saved 503 question without duplicating user messages", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(conversationService, "listConversations").mockResolvedValue({
+      items: [CONVO_2],
+      total: 1,
+      limit: 20,
+      offset: 0,
+    });
+    vi.spyOn(conversationService, "listMessages")
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_2.id,
+        items: [],
+        total: 0,
+        limit: 50,
+        offset: 0,
+      })
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_2.id,
+        items: [
+          {
+            id: "persisted-saved-u",
+            conversation_id: CONVO_2.id,
+            role: "user",
+            content: "Saved question needing reply retry",
+            citations: [],
+            created_at: "2026-12-27T11:05:00Z",
+          },
+        ],
+        total: 1,
+        limit: 50,
+        offset: 0,
+      });
+
+    const sendSpy = vi
+      .spyOn(conversationService, "sendMessage")
+      .mockRejectedValueOnce(new ApiClientError("Gemini busy", { status: 503 }))
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_2.id,
+        user_message: {
+          id: "persisted-saved-u",
+          conversation_id: CONVO_2.id,
+          role: "user",
+          content: "Saved question needing reply retry",
+          citations: [],
+          created_at: "2026-12-27T11:05:00Z",
+        },
+        assistant_message: {
+          id: "msg-a-after-retry",
+          conversation_id: CONVO_2.id,
+          role: "assistant",
+          content: "Assistant reply after retry [1].",
+          citations: [SAMPLE_CIT],
+          created_at: "2026-12-27T11:05:05Z",
+        },
+        citations: [SAMPLE_CIT],
+        abstained: false,
+        retrieval_attempts: 1,
+        retry_count: 0,
+        evidence_grade: "sufficient",
+        verification_is_valid: true,
+      });
+
+    renderChatPage();
+    await user.click(await screen.findByRole("button", { name: /^lora fine-tuning/i }));
+
+    const input = screen.getByLabelText("Ask a research question");
+    await user.type(input, "Saved question needing reply retry");
+    await user.click(screen.getByRole("button", { name: /send/i }));
+
+    expect(
+      await screen.findByText(/your question was saved, but the assistant reply/i),
+    ).toBeInTheDocument();
+
+    // Click Retry button on ErrorBanner -> reuses client_message_id and preserves single user bubble
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText(/Assistant reply after retry/i),
+    ).toBeInTheDocument();
+    expect(sendSpy).toHaveBeenCalledTimes(2);
+    expect(sendSpy.mock.calls[1][1].client_message_id).toBe(
+      sendSpy.mock.calls[0][1].client_message_id,
+    );
+    expect(
+      screen.getAllByText("Saved question needing reply retry"),
+    ).toHaveLength(1);
+  });
+
+  it("shows Retry after browser refresh for an unanswered legacy message without client_message_id and completes without duplication", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(conversationService, "listConversations").mockResolvedValue({
+      items: [CONVO_2],
+      total: 1,
+      limit: 20,
+      offset: 0,
+    });
+    const legacyUnanswered: Message = {
+      id: "legacy-user-msg-1",
+      conversation_id: CONVO_2.id,
+      role: "user",
+      content: "Legacy unanswered question before migration",
+      client_message_id: null,
+      citations: [],
+      created_at: "2026-12-27T08:00:00Z",
+    };
+    vi.spyOn(conversationService, "listMessages").mockResolvedValue({
+      conversation_id: CONVO_2.id,
+      items: [legacyUnanswered],
+      total: 1,
+      limit: 50,
+      offset: 0,
+    });
+    const sendSpy = vi
+      .spyOn(conversationService, "sendMessage")
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_2.id,
+        user_message: legacyUnanswered,
+        assistant_message: {
+          id: "msg-a-legacy-ok",
+          conversation_id: CONVO_2.id,
+          role: "assistant",
+          content: "Legacy retry answer [1].",
+          citations: [SAMPLE_CIT],
+          created_at: "2026-12-30T12:00:00Z",
+        },
+        citations: [SAMPLE_CIT],
+        abstained: false,
+        retrieval_attempts: 1,
+        retry_count: 0,
+        evidence_grade: "sufficient",
+        verification_is_valid: true,
+      });
+
+    render(
+      <MemoryRouter initialEntries={[`/chat?conversation=${CONVO_2.id}`]}>
+        <ChatPage />
+      </MemoryRouter>,
+    );
+
+    expect(
+      await screen.findByText(/does not have an assistant reply yet/i),
+    ).toBeInTheDocument();
+    const retryBtn = screen.getByRole("button", { name: "Retry" });
+
+    await user.click(retryBtn);
+    expect(
+      await screen.findByText(/Legacy retry answer/i),
+    ).toBeInTheDocument();
+    expect(sendSpy).toHaveBeenCalledWith(
+      CONVO_2.id,
+      expect.objectContaining({
+        role: "user",
+        content: "Legacy unanswered question before migration",
+        retry_message_id: "legacy-user-msg-1",
+      }),
+    );
+    expect(sendSpy.mock.calls[0][1].client_message_id).toBeUndefined();
+    expect(
+      screen.getAllByText("Legacy unanswered question before migration"),
+    ).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+  });
+
+  it("shows Retry when switching to an unanswered conversation and hides Retry on completed conversations", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(conversationService, "listConversations").mockResolvedValue({
+      items: [CONVO_1, CONVO_2],
+      total: 2,
+      limit: 20,
+      offset: 0,
+    });
+    const unansweredWithClientId: Message = {
+      id: "unans-user-2",
+      conversation_id: CONVO_2.id,
+      role: "user",
+      content: "Switched thread unanswered question",
+      client_message_id: "cmsg-switched-99",
+      citations: [],
+      created_at: "2026-12-30T11:00:00Z",
+    };
+    vi.spyOn(conversationService, "listMessages").mockImplementation(
+      async (convoId) => {
+        if (convoId === CONVO_1.id) {
+          return {
+            conversation_id: CONVO_1.id,
+            items: HISTORY_MESSAGES,
+            total: HISTORY_MESSAGES.length,
+            limit: 50,
+            offset: 0,
+          };
+        }
+        return {
+          conversation_id: CONVO_2.id,
+          items: [unansweredWithClientId],
+          total: 1,
+          limit: 50,
+          offset: 0,
+        };
+      },
+    );
+    const sendSpy = vi
+      .spyOn(conversationService, "sendMessage")
+      .mockResolvedValueOnce({
+        conversation_id: CONVO_2.id,
+        user_message: unansweredWithClientId,
+        assistant_message: {
+          id: "msg-a-switched-ok",
+          conversation_id: CONVO_2.id,
+          role: "assistant",
+          content: "Switched conversation reply [1].",
+          citations: [SAMPLE_CIT],
+          created_at: "2026-12-30T12:01:00Z",
+        },
+        citations: [SAMPLE_CIT],
+        abstained: false,
+        retrieval_attempts: 1,
+        retry_count: 0,
+        evidence_grade: "sufficient",
+        verification_is_valid: true,
+      });
+
+    renderChatPage();
+
+    // Open completed CONVO_1 -> NO Retry button shown
+    await user.click(
+      await screen.findByRole("button", { name: /^attention mechanism/i }),
+    );
+    expect(
+      await screen.findByText("What replaces recurrence in the Transformer?"),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
+
+    // Switch to CONVO_2 ending with unanswered user message -> Retry appears
+    await user.click(
+      screen.getByRole("button", { name: /^lora fine-tuning/i }),
+    );
+    expect(
+      await screen.findByText(/does not have an assistant reply yet/i),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(
+      await screen.findByText(/Switched conversation reply/i),
+    ).toBeInTheDocument();
+    expect(sendSpy).toHaveBeenCalledWith(
+      CONVO_2.id,
+      expect.objectContaining({
+        client_message_id: "cmsg-switched-99",
+        retry_message_id: "unans-user-2",
+      }),
+    );
+    expect(
+      screen.getAllByText("Switched thread unanswered question"),
+    ).toHaveLength(1);
+  });
 });

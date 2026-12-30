@@ -134,6 +134,7 @@ class TestGeminiLLM(unittest.TestCase):
         llm_timeout = GeminiLLM(
             api_key="test-key",
             client_factory=lambda *_: SimpleNamespace(models=_TimeoutModels()),
+            sleep_fn=lambda _s: None,
         )
         with self.assertRaises(LLMError):
             llm_timeout.generate_answer("Question?", SAMPLE_PASSAGES)
@@ -145,6 +146,7 @@ class TestGeminiLLM(unittest.TestCase):
         llm_api_err = GeminiLLM(
             api_key="test-key",
             client_factory=lambda *_: SimpleNamespace(models=_ApiErrorModels()),
+            sleep_fn=lambda _s: None,
         )
         with self.assertRaises(LLMError):
             llm_api_err.generate_answer("Question?", SAMPLE_PASSAGES)
@@ -156,9 +158,116 @@ class TestGeminiLLM(unittest.TestCase):
         llm_empty = GeminiLLM(
             api_key="test-key",
             client_factory=lambda *_: SimpleNamespace(models=_EmptyModels()),
+            sleep_fn=lambda _s: None,
         )
         with self.assertRaises(LLMError):
             llm_empty.generate_answer("Question?", SAMPLE_PASSAGES)
+
+    def test_retries_transient_http_and_timeout_errors_and_recovers(self) -> None:
+        """Verify 429, 502, 503, 504, and TimeoutError retry up to 3 attempts and recover."""
+        transient_cases = [
+            ("429", genai_errors.APIError(429, {"error": {"message": "RESOURCE_EXHAUSTED"}})),
+            ("502", genai_errors.APIError(502, {"error": {"message": "bad gateway"}})),
+            ("503", genai_errors.APIError(503, {"error": {"message": "unavailable"}})),
+            ("504", genai_errors.APIError(504, {"error": {"message": "gateway timeout"}})),
+            ("timeout", TimeoutError("request timed out")),
+        ]
+        for label, exc_to_raise in transient_cases:
+            with self.subTest(case=label):
+                calls = {"n": 0}
+                sleeps: list[float] = []
+
+                class _FlakyModels:
+                    def generate_content(self, **_kwargs: Any) -> Any:
+                        calls["n"] += 1
+                        if calls["n"] < 3:
+                            raise exc_to_raise
+                        return SimpleNamespace(text="Recovered answer [1].")
+
+                llm = GeminiLLM(
+                    api_key="AIzaFakeKey1234567890",
+                    backoff_base_seconds=1.0,
+                    max_backoff_seconds=8.0,
+                    client_factory=lambda *_: SimpleNamespace(models=_FlakyModels()),
+                    sleep_fn=sleeps.append,
+                    jitter_fn=lambda _a, b: b * 0.5,
+                )
+                result = llm.generate_answer("What is attention?", SAMPLE_PASSAGES)
+                self.assertEqual(result, "Recovered answer [1].")
+                self.assertEqual(calls["n"], 3)
+                self.assertEqual(len(sleeps), 2)
+                self.assertGreater(sleeps[1], sleeps[0])
+
+    def test_retry_cap_and_permanent_errors_not_retried(self) -> None:
+        """Verify max_attempts=3 limit and that 400/403/config errors never retry."""
+        # Exhausting 3 attempts on persistent 503 stops at 3 calls.
+        attempts = {"n": 0}
+
+        class _Always503Models:
+            def generate_content(self, **_kwargs: Any) -> Any:
+                attempts["n"] += 1
+                raise genai_errors.APIError(503, {"error": {"message": "busy"}})
+
+        llm_503 = GeminiLLM(
+            api_key="test-key",
+            client_factory=lambda *_: SimpleNamespace(models=_Always503Models()),
+            sleep_fn=lambda _s: None,
+        )
+        with self.assertRaises(LLMError):
+            llm_503.generate_answer("Question?", SAMPLE_PASSAGES)
+        self.assertEqual(attempts["n"], 3)
+
+        # Permanent 400 and 403 fail on attempt 1 without sleeping or retrying.
+        for code in (400, 403):
+            perm_calls = {"n": 0}
+            sleeps: list[float] = []
+
+            class _PermModels:
+                def generate_content(self, _code=code, **_kwargs: Any) -> Any:
+                    perm_calls["n"] += 1
+                    raise genai_errors.APIError(_code, {"error": {"message": "bad request"}})
+
+            llm_perm = GeminiLLM(
+                api_key="test-key",
+                client_factory=lambda *_, cls=_PermModels: SimpleNamespace(models=cls()),
+                sleep_fn=sleeps.append,
+            )
+            with self.assertRaises(LLMError):
+                llm_perm.generate_answer("Question?", SAMPLE_PASSAGES)
+            self.assertEqual(perm_calls["n"], 1)
+            self.assertEqual(sleeps, [])
+
+        # Missing API key never calls client or sleeps.
+        sleeps_cfg: list[float] = []
+        with patch.dict("os.environ", {}, clear=True):
+            llm_cfg = GeminiLLM(api_key="", sleep_fn=sleeps_cfg.append)
+            with self.assertRaises(LLMConfigurationError):
+                llm_cfg.generate_answer("Question?", SAMPLE_PASSAGES)
+        self.assertEqual(sleeps_cfg, [])
+
+    def test_retry_stops_if_turn_time_budget_exceeded(self) -> None:
+        """Verify retry backoff does not exceed max_retry_duration_seconds."""
+        calls = {"n": 0}
+        now = {"t": 0.0}
+
+        class _Slow503Models:
+            def generate_content(self, **_kwargs: Any) -> Any:
+                calls["n"] += 1
+                now["t"] += 26.0
+                raise genai_errors.APIError(503, {"error": {"message": "busy"}})
+
+        llm = GeminiLLM(
+            api_key="test-key",
+            max_attempts=3,
+            backoff_base_seconds=1.0,
+            max_retry_duration_seconds=25.0,
+            client_factory=lambda *_: SimpleNamespace(models=_Slow503Models()),
+            sleep_fn=lambda _s: None,
+            clock_fn=lambda: now["t"],
+        )
+        with self.assertRaises(LLMError):
+            llm.generate_answer("Question?", SAMPLE_PASSAGES)
+        self.assertEqual(calls["n"], 1)
 
 
 if __name__ == "__main__":

@@ -190,6 +190,10 @@ class TestGraderAndRewriterComponents(unittest.TestCase):
             parse_rewritten_query('{"rewritten_query": "DPR   bi-encoder  architecture"}'),
             "DPR bi-encoder architecture",
         )
+        self.assertEqual(
+            parse_rewritten_query('Suggested query: {"rewritten_query": "scaled dot-product attention"}'),
+            "scaled dot-product attention",
+        )
         self.assertEqual(parse_rewritten_query("LoRA low rank adaptation"), "LoRA low rank adaptation")
 
         for bad in ("", "   ", "{bad", '{"rewritten_query": ""}'):
@@ -382,20 +386,145 @@ class TestAgentStage2Workflow(unittest.TestCase):
         # 3. Rewriter raises failure -> abstain without second retrieval or generation
         llm_3 = _SpyLLM()
         disp_3 = _SequenceDispatcher([[_passage("c1")], [_passage("c2")]])
-        out_rewriter_err = self._run_workflow(
-            "Question?",
-            disp_3,
-            _SequenceGrader(
-                [{"grade": "insufficient", "reason": "need more", "relevant_chunk_ids": []}]
-            ),
-            _SequenceRewriter([RewriterError("rewriter API down")]),
-            llm_3,
-        )
+        with self.assertLogs("app.agent.nodes", level="WARNING") as rewrite_logs:
+            out_rewriter_err = self._run_workflow(
+                "Question?",
+                disp_3,
+                _SequenceGrader(
+                    [{"grade": "insufficient", "reason": "need more", "relevant_chunk_ids": []}]
+                ),
+                _SequenceRewriter([RewriterError("rewriter API down")]),
+                llm_3,
+            )
         self.assertTrue(out_rewriter_err["abstained"])
         self.assertEqual(out_rewriter_err["retry_count"], 0)
         self.assertEqual(len(disp_3.calls), 1)
         self.assertEqual(len(llm_3.calls), 0)
         self.assertIn("rewriting failed", out_rewriter_err["grade_reason"].lower())
+        self.assertTrue(any("rewrite parsing/execution failed" in msg.lower() for msg in rewrite_logs.output))
+
+    def test_evidence_accumulation_dedup_bounding_and_multipart_recovery(self) -> None:
+        """Verify cross-attempt accumulation, deduplication, bounding, and multi-part recovery."""
+        from app.agent import (
+            AgentNodeError,
+            accumulate_passages,
+            build_agent_graph,
+            make_generate_node,
+            make_grade_node,
+            make_retrieve_node,
+            make_rewrite_node,
+            make_verify_citations_node,
+        )
+
+        # 1. Deduplication keeps higher score without duplicating chunk_id, and bounds size.
+        p_a1 = _passage("c_dup", page=2, score=1.5)
+        p_a2 = _passage("c_dup", page=2, score=3.2)
+        p_extra = [_passage(f"c_{i}", score=float(i) * 0.1) for i in range(1, 20)]
+        merged = accumulate_passages([p_a1], [p_a2, *p_extra], max_passages=8)
+        self.assertEqual(len(merged), 8)
+        dup_entries = [p for p in merged if p["chunk_id"] == "c_dup"]
+        self.assertEqual(len(dup_entries), 1)
+        self.assertEqual(dup_entries[0]["score"], 3.2)
+
+        # 2. Multi-part question regression:
+        #    Attempt 1 finds Transformer architecture (p.3); Attempt 2 finds self-attention (p.4).
+        p_arch = _passage(
+            "attn_p0003_arch",
+            doc_id="attention_is_all_you_need",
+            page=3,
+            text="The Transformer follows an encoder-decoder architecture with stacked layers.",
+            score=2.8,
+        )
+        p_attn = _passage(
+            "attn_p0004_self_attn",
+            doc_id="attention_is_all_you_need",
+            page=4,
+            text="Scaled dot-product self-attention computes softmax(QK^T / sqrt(d_k))V.",
+            score=3.1,
+        )
+        p_noise = _passage("noise_1", doc_id="other", page=1, score=0.4)
+
+        dispatcher = _SequenceDispatcher(
+            [
+                [p_arch, p_noise],
+                [p_attn, p_noise],
+            ]
+        )
+
+        class _MultiPartGrader(BaseEvidenceGrader):
+            def __init__(self) -> None:
+                self.seen_candidate_ids: list[list[str]] = []
+
+            def grade(self, question: str, passages: Any) -> Any:
+                cids = [p["chunk_id"] for p in passages]
+                self.seen_candidate_ids.append(cids)
+                has_arch = "attn_p0003_arch" in cids
+                has_attn = "attn_p0004_self_attn" in cids
+                if has_arch and has_attn:
+                    return {
+                        "grade": "sufficient",
+                        "reason": "Combined architecture and self-attention passages cover both parts.",
+                        "relevant_chunk_ids": ["attn_p0003_arch", "attn_p0004_self_attn"],
+                    }
+                return {
+                    "grade": "insufficient",
+                    "reason": "Has architecture overview, missing self-attention mechanism.",
+                    "relevant_chunk_ids": [],
+                }
+
+        grader = _MultiPartGrader()
+        rewriter = _SequenceRewriter(["Attention Is All You Need scaled dot-product self-attention"])
+        llm = _SpyLLM("The Transformer uses stacked encoder-decoder layers [2] with scaled dot-product self-attention [1].")
+
+        with self.assertLogs("app.agent.nodes", level="INFO") as info_logs:
+            out = self._run_workflow(
+                "What is the Transformer architecture and how does self-attention work?",
+                dispatcher,
+                grader,
+                rewriter,
+                llm,
+            )
+
+        self.assertFalse(out["abstained"])
+        self.assertEqual(out["retry_count"], 1)
+        # Attempt 2 grader received BOTH accumulated passages (arch + attn), deduplicated noise_1 once.
+        self.assertEqual(
+            set(grader.seen_candidate_ids[1]),
+            {"attn_p0003_arch", "attn_p0004_self_attn", "noise_1"},
+        )
+        # Current-attempt passages preserve attempt 2's exact list.
+        self.assertEqual(
+            [p["chunk_id"] for p in out["current_passages"]],
+            ["attn_p0004_self_attn", "noise_1"],
+        )
+        # Accepted passages include evidence from BOTH attempts cleanly with verified citations.
+        self.assertEqual(
+            {p["chunk_id"] for p in out["accepted_passages"]},
+            {"attn_p0003_arch", "attn_p0004_self_attn"},
+        )
+        self.assertEqual(len(out["citations"]), 2)
+        self.assertTrue(any("attempt=2" in log and "accumulated=3" in log for log in info_logs.output))
+
+        # 3. Unexpected internal exception in grader or rewriter raises AgentNodeError (not masked as abstention).
+        class _BuggyGrader(BaseEvidenceGrader):
+            def grade(self, question: str, passages: Any) -> Any:
+                raise RuntimeError("unexpected bug in grader")
+
+        buggy_graph = build_agent_graph(
+            retrieve_node=make_retrieve_node(
+                _SequenceDispatcher([[_passage("c1")]]),
+                max_accumulated_passages=4,
+            ),
+            grade_node=make_grade_node(_BuggyGrader()),
+            rewrite_node=make_rewrite_node(_SequenceRewriter(["r1"])),
+            generate_node=make_generate_node(_SpyLLM()),
+            verify_node=make_verify_citations_node(),
+        )
+        with self.assertRaises(AgentNodeError):
+            buggy_graph.invoke(
+                create_initial_state("Question?"),
+                config={"configurable": {"db_session": object(), "conversation_id": "conv-bug"}},
+            )
 
 
 if __name__ == "__main__":

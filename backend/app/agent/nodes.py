@@ -1,24 +1,40 @@
 """LangGraph node implementations for retrieval, grading, rewriting, and generation."""
 
+import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from langchain_core.runnables import RunnableConfig
 from sqlalchemy.orm import Session
 
-from app.agent.grader import BaseEvidenceGrader
+from app.agent.coverage import check_subtopic_coverage
+from app.agent.grader import BaseEvidenceGrader, GradingError
 from app.agent.graph import DEFAULT_ABSTENTION_ANSWER
-from app.agent.rewriter import BaseQueryRewriter, normalize_query_for_dedup
-from app.agent.state import DEFAULT_MAX_RETRIES, AgentState
+from app.agent.rewriter import BaseQueryRewriter, RewriterError, normalize_query_for_dedup
+from app.agent.state import (
+    DEFAULT_MAX_ACCUMULATED_EVIDENCE,
+    DEFAULT_MAX_RETRIES,
+    AgentState,
+)
 from app.citations.verifier import CitationVerifier
 from app.llm.base import BaseLLM
 from app.retrieval.dense import RetrievedPassage
 from app.retrieval.dispatcher import RetrievalDispatcher
 
+logger = logging.getLogger(__name__)
+
 
 class AgentNodeError(RuntimeError):
     """Raised when an unrecoverable runtime failure occurs inside an agent node."""
+
+
+def _sanitize_log_text(text: str, *, max_len: int = 200) -> str:
+    """Normalize and bound text for logs without exposing full prompts or passages."""
+    collapsed = " ".join(str(text).split())
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 3] + "..."
 
 
 def _append_latency(
@@ -49,10 +65,70 @@ def _resolve_db_session(
     )
 
 
+def _resolve_log_context(config: Any) -> str:
+    if isinstance(config, dict):
+        configurable = config.get("configurable")
+        if isinstance(configurable, dict):
+            convo_id = configurable.get("conversation_id")
+            if convo_id:
+                return f"conversation_id={convo_id}"
+            req_id = configurable.get("request_id")
+            if req_id:
+                return f"request_id={req_id}"
+    return "conversation_id=none"
+
+
+def accumulate_passages(
+    existing: Sequence[RetrievedPassage],
+    current: Sequence[RetrievedPassage],
+    *,
+    max_passages: int = DEFAULT_MAX_ACCUMULATED_EVIDENCE,
+) -> list[RetrievedPassage]:
+    """Accumulate distinct passages by ``chunk_id`` while preserving current rank order."""
+    if isinstance(max_passages, bool) or not isinstance(max_passages, int) or max_passages <= 0:
+        raise ValueError(f"max_passages must be a positive integer, got {max_passages!r}.")
+
+    prior_scores: dict[str, float] = {}
+    prior_unique: list[RetrievedPassage] = []
+    for item in existing:
+        cid = item["chunk_id"]
+        score = float(item.get("score", 0.0))
+        if cid not in prior_scores:
+            prior_scores[cid] = score
+            prior_unique.append(dict(item))  # type: ignore[arg-type]
+        elif score > prior_scores[cid]:
+            prior_scores[cid] = score
+
+    seen_ids: set[str] = set()
+    ordered_current: list[RetrievedPassage] = []
+    for item in current:
+        cid = item["chunk_id"]
+        if cid in seen_ids:
+            continue
+        seen_ids.add(cid)
+        copy_item: RetrievedPassage = dict(item)  # type: ignore[assignment]
+        cur_score = float(copy_item.get("score", 0.0))
+        if cid in prior_scores and prior_scores[cid] > cur_score:
+            copy_item["score"] = prior_scores[cid]
+        ordered_current.append(copy_item)
+
+    remaining_prior = [
+        item for item in prior_unique if item["chunk_id"] not in seen_ids
+    ]
+    remaining_prior.sort(
+        key=lambda item: float(item.get("score", 0.0)),
+        reverse=True,
+    )
+
+    combined = ordered_current + remaining_prior
+    return combined[:max_passages]
+
+
 def make_retrieve_node(
     dispatcher: RetrievalDispatcher | Any,
     *,
     db_session: Session | Any | None = None,
+    max_accumulated_passages: int = DEFAULT_MAX_ACCUMULATED_EVIDENCE,
     timer: Callable[[], float] | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Create the LangGraph ``retrieve`` node delegating to ``RetrievalDispatcher``."""
@@ -63,7 +139,10 @@ def make_retrieve_node(
         config: RunnableConfig | None = None,
     ) -> dict[str, Any]:
         session = _resolve_db_session(config, db_session)
+        log_ctx = _resolve_log_context(config)
         query = state["current_query"]
+        history_before = list(state.get("query_history") or [])
+        attempt_num = len(history_before) + 1
 
         t0 = clock()
         passages = list(
@@ -82,15 +161,35 @@ def make_retrieve_node(
             state.get("retrieved_chunk_pool") or {}
         )
         for item in passages:
-            pool[item["chunk_id"]] = item
+            cid = item["chunk_id"]
+            if cid not in pool or float(item.get("score", 0.0)) >= float(pool[cid].get("score", 0.0)):
+                pool[cid] = item
 
-        history = [*list(state.get("query_history") or []), query]
+        accumulated = accumulate_passages(
+            state.get("accumulated_passages") or [],
+            passages,
+            max_passages=max_accumulated_passages,
+        )
+
+        history = [*history_before, query]
+        logger.info(
+            "Agent retrieval completed (%s): attempt=%d query_preview=%r retrieved=%d accumulated=%d pool_total=%d elapsed_ms=%.1f",
+            log_ctx,
+            attempt_num,
+            _sanitize_log_text(query, max_len=120),
+            len(passages),
+            len(accumulated),
+            len(pool),
+            elapsed_ms,
+        )
         return {
             "query_history": history,
             "current_passages": passages,
+            "accumulated_passages": accumulated,
             "retrieved_chunk_pool": pool,
-            # Clear prior grading state for every fresh retrieval attempt.
+            # Clear prior grading selection while keeping accumulated_passages for cross-attempt grading.
             "accepted_passages": [],
+            "missing_subtopics": [],
             "grade_reason": "",
             "abstained": False,
             "node_latencies_ms": _append_latency(state, "retrieve", elapsed_ms),
@@ -103,20 +202,39 @@ def make_grade_node(
     grader: BaseEvidenceGrader,
     *,
     timer: Callable[[], float] | None = None,
-) -> Callable[[AgentState], dict[str, Any]]:
-    """Create the LangGraph ``grade_evidence`` node approving ``accepted_passages``."""
+) -> Callable[..., dict[str, Any]]:
+    """Create the LangGraph ``grade_evidence`` node evaluating accumulated passages."""
     clock = timer or time.perf_counter
 
-    def _grade_node(state: AgentState) -> dict[str, Any]:
+    def _grade_node(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
+        log_ctx = _resolve_log_context(config)
         current_passages = list(state.get("current_passages") or [])
+        accumulated_passages = list(state.get("accumulated_passages") or [])
+        candidates = accumulated_passages if accumulated_passages else current_passages
+        attempt_num = max(1, len(state.get("query_history") or []))
+        current_query = state.get("current_query", state.get("original_question", ""))
+        retry_count = int(state.get("retry_count", 0))
+        max_retries = int(state.get("max_retries", DEFAULT_MAX_RETRIES))
+
         t0 = clock()
 
-        if not current_passages:
+        if not candidates:
             elapsed_ms = max(0.0, (clock() - t0) * 1000.0)
+            reason = "No candidate passages were retrieved for the query."
+            logger.info(
+                "Agent evidence grading (%s): attempt=%d grade=insufficient accepted=0 accepted_chunk_ids=[] accumulated=0 grade_reason=%r",
+                log_ctx,
+                attempt_num,
+                reason,
+            )
             return {
                 "evidence_grade": "insufficient",
-                "grade_reason": "No passages were retrieved for the current query.",
+                "grade_reason": reason,
                 "accepted_passages": [],
+                "missing_subtopics": [],
                 "abstained": False,
                 "node_latencies_ms": _append_latency(
                     state, "grade_evidence", elapsed_ms
@@ -124,7 +242,7 @@ def make_grade_node(
             }
 
         try:
-            result = grader.grade(state["original_question"], current_passages)
+            result = grader.grade(state["original_question"], candidates)
             if not isinstance(result, dict):
                 raise ValueError("Grader returned non-dictionary result.")
             grade = result.get("grade")
@@ -136,59 +254,132 @@ def make_grade_node(
                 raise ValueError("Grader returned empty reason.")
             if not isinstance(relevant_ids, list):
                 raise ValueError("Grader returned invalid relevant_chunk_ids.")
-        except Exception as exc:
+        except (GradingError, ValueError) as exc:
             elapsed_ms = max(0.0, (clock() - t0) * 1000.0)
-            # Grading failure must never be treated as sufficient; force safe abstention.
+            logger.warning(
+                "Agent malformed or failed grader output (%s): attempt=%d current=%d accumulated=%d error=%s; forcing safe abstention.",
+                log_ctx,
+                attempt_num,
+                len(current_passages),
+                len(candidates),
+                exc,
+            )
             return {
                 "evidence_grade": "insufficient",
                 "grade_reason": f"Evidence grading failed: {exc}",
                 "accepted_passages": [],
+                "missing_subtopics": [],
+                "abstained": True,
+                "node_latencies_ms": _append_latency(
+                    state, "grade_evidence", elapsed_ms
+                ),
+            }
+        except Exception as exc:
+            logger.exception(
+                "Unexpected internal error in evidence grader (%s): attempt=%d",
+                log_ctx,
+                attempt_num,
+            )
+            raise AgentNodeError(
+                f"Unexpected internal evidence grading error ({type(exc).__name__}): {exc}"
+            ) from exc
+
+        elapsed_ms = max(0.0, (clock() - t0) * 1000.0)
+
+        allowed_set = {
+            cid.strip()
+            for cid in relevant_ids
+            if isinstance(cid, str) and cid.strip()
+        }
+        selected_passages = [p for p in candidates if p["chunk_id"] in allowed_set]
+
+        if grade == "sufficient" and not selected_passages:
+            malformed_reason = (
+                "Grader marked evidence sufficient but referenced no valid "
+                "chunk_id from accumulated candidate passages."
+            )
+            logger.warning(
+                "Agent malformed grader output (%s): attempt=%d grade=sufficient accepted=0 accepted_chunk_ids=[] accumulated=%d grade_reason=%r",
+                log_ctx,
+                attempt_num,
+                len(candidates),
+                malformed_reason,
+            )
+            return {
+                "evidence_grade": "insufficient",
+                "grade_reason": malformed_reason,
+                "accepted_passages": [],
+                "missing_subtopics": [],
                 "abstained": True,
                 "node_latencies_ms": _append_latency(
                     state, "grade_evidence", elapsed_ms
                 ),
             }
 
-        elapsed_ms = max(0.0, (clock() - t0) * 1000.0)
+        clean_reason = reason.strip()
+        coverage = check_subtopic_coverage(state["original_question"], selected_passages)
 
-        if grade == "sufficient":
-            allowed_set = {
-                cid.strip()
-                for cid in relevant_ids
-                if isinstance(cid, str) and cid.strip()
-            }
-            accepted = [
-                p for p in current_passages if p["chunk_id"] in allowed_set
-            ]
-            if not accepted:
-                return {
-                    "evidence_grade": "insufficient",
-                    "grade_reason": (
-                        "Grader marked evidence sufficient but referenced no valid "
-                        "chunk_id from current_passages."
-                    ),
-                    "accepted_passages": [],
-                    "abstained": True,
-                    "node_latencies_ms": _append_latency(
-                        state, "grade_evidence", elapsed_ms
-                    ),
-                }
-            return {
-                "evidence_grade": "sufficient",
-                "grade_reason": reason.strip(),
-                "accepted_passages": accepted,
-                "abstained": False,
-                "node_latencies_ms": _append_latency(
-                    state, "grade_evidence", elapsed_ms
-                ),
-            }
+        out_grade = grade
+        out_reason = clean_reason
+        out_accepted = selected_passages if grade == "sufficient" else []
+        out_missing: list[str] = []
 
+        if coverage["is_multipart"]:
+            missing = list(coverage["missing_subtopics"])
+            if grade == "sufficient" and not missing:
+                out_grade = "sufficient"
+                out_accepted = selected_passages
+                out_missing = []
+            elif missing and selected_passages and (
+                grade == "sufficient" or bool(coverage["covered_subtopics"])
+            ):
+                missing_note = (
+                    "Missing coverage for requested subtopics: "
+                    + "; ".join(missing)
+                    + "."
+                )
+                if "missing coverage for requested subtopics" not in clean_reason.lower():
+                    out_reason = f"{clean_reason} {missing_note}".strip()
+                out_missing = missing
+                if retry_count < max_retries:
+                    out_grade = "insufficient"
+                    out_accepted = []
+                else:
+                    # Retries are exhausted but partial verified evidence exists; generate a qualified answer.
+                    out_grade = "sufficient"
+                    out_accepted = selected_passages
+            elif grade == "insufficient" and not missing and selected_passages:
+                # Grader flagged insufficient despite all extracted subtopics matching keywords; keep insufficient.
+                out_grade = "insufficient"
+                out_accepted = []
+                out_missing = []
+            else:
+                out_grade = "insufficient"
+                out_accepted = []
+                out_missing = missing
+
+        accepted_ids = [p["chunk_id"] for p in out_accepted]
+        logger.info(
+            "Agent evidence grading (%s): attempt=%d grade=%s accepted=%d accepted_chunk_ids=%s accumulated=%d retry_count=%d/%d grade_reason=%r",
+            log_ctx,
+            attempt_num,
+            out_grade,
+            len(accepted_ids),
+            accepted_ids,
+            len(candidates),
+            retry_count,
+            max_retries,
+            _sanitize_log_text(out_reason),
+        )
         return {
-            "evidence_grade": "insufficient",
-            "grade_reason": reason.strip(),
-            "accepted_passages": [],
+            "evidence_grade": out_grade,
+            "grade_reason": out_reason,
+            "accepted_passages": out_accepted,
+            "missing_subtopics": out_missing,
             "abstained": False,
-            "node_latencies_ms": _append_latency(state, "grade_evidence", elapsed_ms),
+            "node_latencies_ms": _append_latency(
+                state, "grade_evidence", elapsed_ms
+            ),
         }
 
     return _grade_node
@@ -198,11 +389,15 @@ def make_rewrite_node(
     rewriter: BaseQueryRewriter,
     *,
     timer: Callable[[], float] | None = None,
-) -> Callable[[AgentState], dict[str, Any]]:
+) -> Callable[..., dict[str, Any]]:
     """Create the LangGraph ``rewrite_query`` node with retry-cap and duplicate guards."""
     clock = timer or time.perf_counter
 
-    def _rewrite_node(state: AgentState) -> dict[str, Any]:
+    def _rewrite_node(
+        state: AgentState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
+        log_ctx = _resolve_log_context(config)
         retry_count = int(state.get("retry_count", 0))
         max_retries = int(state.get("max_retries", DEFAULT_MAX_RETRIES))
         history = list(state.get("query_history") or [])
@@ -210,15 +405,23 @@ def make_rewrite_node(
         grade_reason = state.get("grade_reason") or ""
 
         if retry_count >= max_retries:
+            reason = (
+                grade_reason
+                or f"Maximum retry limit ({max_retries}) reached before rewrite."
+            )
+            logger.info(
+                "Agent maximum retry limit reached (%s): retry_count=%d max_retries=%d; abstaining with reason=%r",
+                log_ctx,
+                retry_count,
+                max_retries,
+                reason,
+            )
             return {
                 "accepted_passages": [],
                 "abstained": True,
                 "final_answer": DEFAULT_ABSTENTION_ANSWER,
                 "citations": [],
-                "grade_reason": (
-                    grade_reason
-                    or f"Maximum retry limit ({max_retries}) reached before rewrite."
-                ),
+                "grade_reason": reason,
                 "verification_report": {
                     "is_valid": True,
                     "abstained": True,
@@ -239,9 +442,17 @@ def make_rewrite_node(
             if not isinstance(rewritten, str) or not rewritten.strip():
                 raise ValueError("Rewriter returned an empty query.")
             rewritten_clean = rewritten.strip()
-        except Exception as exc:
+        except (RewriterError, ValueError) as exc:
             elapsed_ms = max(0.0, (clock() - t0) * 1000.0)
             reason = f"Query rewriting failed: {exc}"
+            logger.warning(
+                "Agent rewrite parsing/execution failed (%s): retry_count=%d/%d query=%r error=%s; abstaining.",
+                log_ctx,
+                retry_count,
+                max_retries,
+                current_query,
+                exc,
+            )
             return {
                 "accepted_passages": [],
                 "abstained": True,
@@ -259,6 +470,17 @@ def make_rewrite_node(
                     state, "rewrite_query", elapsed_ms
                 ),
             }
+        except Exception as exc:
+            logger.exception(
+                "Unexpected internal error in query rewriter (%s): retry_count=%d/%d query=%r",
+                log_ctx,
+                retry_count,
+                max_retries,
+                current_query,
+            )
+            raise AgentNodeError(
+                f"Unexpected internal query rewriting error ({type(exc).__name__}): {exc}"
+            ) from exc
 
         elapsed_ms = max(0.0, (clock() - t0) * 1000.0)
 
@@ -269,6 +491,13 @@ def make_rewrite_node(
             reason = (
                 f"Rewriter repeated an earlier search query ({rewritten_clean!r}); "
                 "abstaining without duplicate retrieval."
+            )
+            logger.info(
+                "Agent duplicate rewrite detected (%s): retry_count=%d/%d repeated_query=%r; abstaining.",
+                log_ctx,
+                retry_count,
+                max_retries,
+                rewritten_clean,
             )
             return {
                 "accepted_passages": [],
@@ -288,6 +517,13 @@ def make_rewrite_node(
                 ),
             }
 
+        logger.info(
+            "Agent query rewritten (%s): next_retry=%d/%d new_query=%r",
+            log_ctx,
+            retry_count + 1,
+            max_retries,
+            rewritten_clean,
+        )
         return {
             "current_query": rewritten_clean,
             "retry_count": retry_count + 1,
@@ -318,7 +554,23 @@ def make_generate_node(
             }
 
         t0 = clock()
-        raw_answer = llm.generate_answer(state["original_question"], accepted)
+        question_for_llm = state["original_question"]
+        missing_subtopics = [
+            item.strip()
+            for item in (state.get("missing_subtopics") or [])
+            if isinstance(item, str) and item.strip()
+        ]
+        if missing_subtopics:
+            missing_summary = "; ".join(missing_subtopics)
+            question_for_llm = (
+                f"{question_for_llm}\n\n"
+                "Evidence coverage note: The supplied passages cover only part of the question "
+                f"and do NOT contain verified evidence for: {missing_summary}. "
+                "Answer ONLY the subtopics directly supported by the supplied passages with inline citations, "
+                "and explicitly state which requested subtopics lack sufficient evidence without inventing facts."
+            )
+
+        raw_answer = llm.generate_answer(question_for_llm, accepted)
         elapsed_ms = max(0.0, (clock() - t0) * 1000.0)
         return {
             "raw_answer": raw_answer,

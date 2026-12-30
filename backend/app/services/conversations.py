@@ -9,7 +9,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -94,11 +94,17 @@ def _normalize_utc(dt: datetime) -> datetime:
 def _next_monotonic_message_timestamp(db: Session, conversation_id: uuid.UUID) -> datetime:
     """Ensure sequential API messages receive strictly increasing timestamps."""
     now = datetime.now(timezone.utc)
-    latest = db.execute(
-        select(func.max(Message.created_at)).where(
-            Message.conversation_id == conversation_id
-        )
-    ).scalar_one_or_none()
+    try:
+        latest = db.execute(
+            select(func.max(Message.created_at)).where(
+                Message.conversation_id == conversation_id
+            )
+        ).scalar_one_or_none()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise ConversationDatabaseError(
+            f"Failed to compute message timestamp for conversation '{conversation_id}': {exc}"
+        ) from exc
     if latest is None:
         return now
     latest_utc = _normalize_utc(latest)
@@ -154,12 +160,18 @@ def _get_owned_conversation(
     conversation_id: uuid.UUID,
     user_id: uuid.UUID,
 ) -> Conversation:
-    convo = db.execute(
-        select(Conversation).where(
-            Conversation.id == conversation_id,
-            Conversation.user_id == user_id,
-        )
-    ).scalar_one_or_none()
+    try:
+        convo = db.execute(
+            select(Conversation).where(
+                Conversation.id == conversation_id,
+                Conversation.user_id == user_id,
+            )
+        ).scalar_one_or_none()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise ConversationDatabaseError(
+            f"Failed to verify conversation '{conversation_id}': {exc}"
+        ) from exc
     if convo is None:
         raise ConversationNotFoundError(
             f"Conversation '{conversation_id}' was not found."
@@ -309,14 +321,14 @@ def delete_conversation(
         conversation_id=conversation_id,
         user_id=user_id,
     )
-    msg_count = int(
-        db.execute(
-            select(func.count(Message.id)).where(
-                Message.conversation_id == conversation_id
-            )
-        ).scalar_one()
-    )
     try:
+        msg_count = int(
+            db.execute(
+                select(func.count(Message.id)).where(
+                    Message.conversation_id == conversation_id
+                )
+            ).scalar_one()
+        )
         db.delete(convo)
         db.commit()
     except SQLAlchemyError as exc:
@@ -368,6 +380,7 @@ def _serialize_message(message: Message) -> dict[str, Any]:
         "conversation_id": message.conversation_id,
         "role": message.role,
         "content": message.content,
+        "client_message_id": message.client_message_id,
         "citations": citations_payload,
         "created_at": message.created_at,
     }
@@ -458,6 +471,43 @@ def get_conversation_message(
     return _serialize_message(message)
 
 
+def _normalize_client_message_id(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _find_message_by_client_id(
+    db: Session,
+    *,
+    conversation_id: uuid.UUID,
+    client_message_id: str,
+) -> Message | None:
+    try:
+        return (
+            db.execute(
+                select(Message)
+                .options(
+                    selectinload(Message.citations)
+                    .selectinload(Citation.chunk)
+                    .selectinload(DocumentChunk.document)
+                )
+                .where(
+                    Message.conversation_id == conversation_id,
+                    Message.client_message_id == client_message_id,
+                )
+            )
+            .scalars()
+            .one_or_none()
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise ConversationDatabaseError(
+            f"Failed to look up message idempotency key for conversation '{conversation_id}': {exc}"
+        ) from exc
+
+
 def create_user_message(
     db: Session,
     *,
@@ -465,6 +515,7 @@ def create_user_message(
     user_id: uuid.UUID,
     role: str,
     content: str,
+    client_message_id: str | None = None,
 ) -> dict[str, Any]:
     """Persist a validated user message without generating assistant responses."""
     normalized_role = role.strip().lower() if isinstance(role, str) else ""
@@ -477,16 +528,27 @@ def create_user_message(
             "Stage 4 message creation accepts role='user' only."
         )
 
+    normalized_client_id = _normalize_client_message_id(client_message_id)
     convo = _get_owned_conversation(
         db,
         conversation_id=conversation_id,
         user_id=user_id,
     )
+    if normalized_client_id is not None:
+        existing = _find_message_by_client_id(
+            db,
+            conversation_id=conversation_id,
+            client_message_id=normalized_client_id,
+        )
+        if existing is not None:
+            return _serialize_message(existing)
+
     msg_ts = _next_monotonic_message_timestamp(db, conversation_id)
     message = Message(
         conversation_id=convo.id,
         role=normalized_role,
         content=content,
+        client_message_id=normalized_client_id,
         created_at=msg_ts,
     )
     try:
@@ -494,6 +556,19 @@ def create_user_message(
         convo.updated_at = msg_ts
         db.commit()
         db.refresh(message)
+    except IntegrityError:
+        db.rollback()
+        if normalized_client_id is not None:
+            raced = _find_message_by_client_id(
+                db,
+                conversation_id=conversation_id,
+                client_message_id=normalized_client_id,
+            )
+            if raced is not None:
+                return _serialize_message(raced)
+        raise ConversationDatabaseError(
+            f"Integrity error while persisting message in conversation '{conversation_id}'."
+        )
     except SQLAlchemyError as exc:
         db.rollback()
         raise ConversationDatabaseError(
@@ -505,6 +580,7 @@ def create_user_message(
         "conversation_id": message.conversation_id,
         "role": message.role,
         "content": message.content,
+        "client_message_id": message.client_message_id,
         "citations": [],
         "created_at": message.created_at,
     }
@@ -650,41 +726,188 @@ def generate_conversation_turn(
     doc_id: str | None = None,
     max_retries: int | None = None,
     history_window: int = DEFAULT_HISTORY_WINDOW,
+    client_message_id: str | None = None,
+    retry_message_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Persist user message, run Phase 7 LangGraph agent, verify & persist reply/citations.
 
     Failure policy:
     - The validated user message is committed first so the user's question is preserved.
+    - When ``retry_message_id`` or ``client_message_id`` resolves to an existing user
+      message in the same conversation, no duplicate user row is created (returning an
+      already-completed assistant turn if present, or generating only the missing
+      assistant reply if incomplete, including legacy rows where ``client_message_id`` is NULL).
     - Retrieval, Gemini/rate-limit, or citation verification failures abort before
       writing any assistant message or citations (no partial assistant state).
     - Assistant message + verified citations are written in a single atomic transaction.
     """
-    # 1. Verify ownership and fetch bounded same-conversation history BEFORE persisting turn.
-    _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
-    prior_messages = (
-        db.execute(
-            select(Message)
-            .where(Message.conversation_id == conversation_id)
-            .order_by(Message.created_at.desc(), Message.id.desc())
-            .limit(max(0, int(history_window)))
-        )
-        .scalars()
-        .all()
-    )
-    prior_chronological = list(reversed(prior_messages))
+    normalized_client_id = _normalize_client_message_id(client_message_id)
 
-    # 2. Persist and commit user message first.
-    user_msg_dict = create_user_message(
-        db,
-        conversation_id=conversation_id,
-        user_id=user_id,
-        role=role,
-        content=content,
-    )
+    # 1. Verify ownership and handle optional idempotent replay/retry BEFORE persisting.
+    _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
+    existing_user_msg: Message | None = None
+    if retry_message_id is not None:
+        try:
+            retry_target = (
+                db.execute(
+                    select(Message)
+                    .options(
+                        selectinload(Message.citations)
+                        .selectinload(Citation.chunk)
+                        .selectinload(DocumentChunk.document)
+                    )
+                    .where(
+                        Message.id == retry_message_id,
+                        Message.conversation_id == conversation_id,
+                    )
+                )
+                .scalars()
+                .one_or_none()
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise ConversationDatabaseError(
+                f"Failed to load retry target message '{retry_message_id}': {exc}"
+            ) from exc
+
+        if retry_target is None:
+            raise MessageNotFoundError(
+                f"Message '{retry_message_id}' was not found in conversation '{conversation_id}'."
+            )
+        if retry_target.role != "user":
+            raise InvalidMessageRoleError(
+                "Only user messages can be retried."
+            )
+        if (
+            normalized_client_id is not None
+            and retry_target.client_message_id is not None
+            and retry_target.client_message_id != normalized_client_id
+        ):
+            raise InvalidMessageRoleError(
+                "retry_message_id does not match the provided client_message_id."
+            )
+        existing_user_msg = retry_target
+    elif normalized_client_id is not None:
+        existing_user_msg = _find_message_by_client_id(
+            db,
+            conversation_id=conversation_id,
+            client_message_id=normalized_client_id,
+        )
+
+    if existing_user_msg is not None:
+        try:
+            next_msg = (
+                db.execute(
+                    select(Message)
+                    .options(
+                        selectinload(Message.citations)
+                        .selectinload(Citation.chunk)
+                        .selectinload(DocumentChunk.document)
+                    )
+                    .where(
+                        Message.conversation_id == conversation_id,
+                        or_(
+                            Message.created_at > existing_user_msg.created_at,
+                            and_(
+                                Message.created_at == existing_user_msg.created_at,
+                                Message.id > existing_user_msg.id,
+                            ),
+                        ),
+                    )
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                    .limit(1)
+                )
+                .scalars()
+                .first()
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise ConversationDatabaseError(
+                f"Failed to check prior turn completion for '{conversation_id}': {exc}"
+            ) from exc
+
+        if next_msg is not None and next_msg.role == "assistant":
+            existing_user_dict = _serialize_message(existing_user_msg)
+            existing_assistant_dict = _serialize_message(next_msg)
+            existing_cits = existing_assistant_dict["citations"]
+            abstained = len(existing_cits) == 0 and (
+                "insufficient" in existing_assistant_dict["content"].lower()
+            )
+            return {
+                "conversation_id": conversation_id,
+                "user_message": existing_user_dict,
+                "assistant_message": existing_assistant_dict,
+                "citations": existing_cits,
+                "abstained": abstained,
+                "retrieval_attempts": 0,
+                "retry_count": 0,
+                "evidence_grade": None,
+                "verification_is_valid": True,
+            }
+
+        try:
+            prior_messages = (
+                db.execute(
+                    select(Message)
+                    .where(
+                        Message.conversation_id == conversation_id,
+                        or_(
+                            Message.created_at < existing_user_msg.created_at,
+                            and_(
+                                Message.created_at == existing_user_msg.created_at,
+                                Message.id < existing_user_msg.id,
+                            ),
+                        ),
+                    )
+                    .order_by(Message.created_at.desc(), Message.id.desc())
+                    .limit(max(0, int(history_window)))
+                )
+                .scalars()
+                .all()
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise ConversationDatabaseError(
+                f"Failed to load prior history for '{conversation_id}': {exc}"
+            ) from exc
+
+        prior_chronological = list(reversed(prior_messages))
+        user_msg_dict = _serialize_message(existing_user_msg)
+        question_content = existing_user_msg.content
+    else:
+        try:
+            prior_messages = (
+                db.execute(
+                    select(Message)
+                    .where(Message.conversation_id == conversation_id)
+                    .order_by(Message.created_at.desc(), Message.id.desc())
+                    .limit(max(0, int(history_window)))
+                )
+                .scalars()
+                .all()
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise ConversationDatabaseError(
+                f"Failed to load prior history for '{conversation_id}': {exc}"
+            ) from exc
+
+        prior_chronological = list(reversed(prior_messages))
+
+        # 2. Persist and commit user message first.
+        user_msg_dict = create_user_message(
+            db,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            role=role,
+            content=content,
+            client_message_id=normalized_client_id,
+        )
+        question_content = content
 
     # 3. Run Phase 7 LangGraph workflow with bounded same-thread context.
     contextual_question = format_agent_question_with_history(
-        content,
+        question_content,
         prior_chronological,
         max_turns=history_window,
     )
@@ -711,7 +934,12 @@ def generate_conversation_turn(
                 candidate_k=resolved_candidate_k,
                 max_retries=resolved_max_retries,
             ),
-            config={"configurable": {"db_session": db}},
+            config={
+                "configurable": {
+                    "db_session": db,
+                    "conversation_id": str(conversation_id),
+                }
+            },
         )
     except RetrievalDispatcherError as exc:
         logger.error("Retrieval failure during conversation turn '%s': %s", conversation_id, exc)
@@ -824,11 +1052,17 @@ def generate_conversation_turn(
     excerpt_by_chunk: dict[str, str] = {}
     if validated_citations:
         cit_chunk_ids = [item["chunk_id"] for item in validated_citations]
-        chunk_rows = db.execute(
-            select(DocumentChunk.chunk_id, DocumentChunk.text).where(
-                DocumentChunk.chunk_id.in_(cit_chunk_ids)
-            )
-        ).all()
+        try:
+            chunk_rows = db.execute(
+                select(DocumentChunk.chunk_id, DocumentChunk.text).where(
+                    DocumentChunk.chunk_id.in_(cit_chunk_ids)
+                )
+            ).all()
+        except SQLAlchemyError as exc:
+            db.rollback()
+            raise ConversationDatabaseError(
+                f"Failed to load citation excerpts for '{conversation_id}': {exc}"
+            ) from exc
         excerpt_by_chunk = {str(cid): str(txt) for cid, txt in chunk_rows}
 
     serialized_citations = [

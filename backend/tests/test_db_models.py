@@ -100,7 +100,14 @@ class TestDatabaseSchemaAndModels(unittest.TestCase):
                 "created_at",
             },
             "conversations": {"id", "user_id", "title", "created_at", "updated_at"},
-            "messages": {"id", "conversation_id", "role", "content", "created_at"},
+            "messages": {
+                "id",
+                "conversation_id",
+                "role",
+                "content",
+                "client_message_id",
+                "created_at",
+            },
             "citations": {
                 "id",
                 "message_id",
@@ -350,9 +357,9 @@ class TestAlembicConfiguration(unittest.TestCase):
 
         script_dir = ScriptDirectory.from_config(cfg)
         heads = script_dir.get_heads()
-        self.assertEqual(heads, ["947a2d2f94f7"])
-        head_rev = script_dir.get_revision("947a2d2f94f7")
-        self.assertEqual(head_rev.down_revision, "e9a7a54c450e")
+        self.assertEqual(heads, ["8a441b7a7554"])
+        head_rev = script_dir.get_revision("8a441b7a7554")
+        self.assertEqual(head_rev.down_revision, "947a2d2f94f7")
 
         sql_buffer = io.StringIO()
         with redirect_stdout(sql_buffer):
@@ -365,16 +372,18 @@ class TestAlembicConfiguration(unittest.TestCase):
         self.assertIn("ALTER TABLE documents ADD COLUMN error_message TEXT", rendered_upgrade)
         self.assertIn("ALTER TABLE citations ADD COLUMN citation_number INTEGER", rendered_upgrade)
         self.assertIn("uq_citations_message_id_citation_number", rendered_upgrade)
+        self.assertIn("ALTER TABLE messages ADD COLUMN client_message_id VARCHAR(128)", rendered_upgrade)
+        self.assertIn("uq_messages_conversation_id_client_message_id", rendered_upgrade)
 
         down_buffer = io.StringIO()
         with redirect_stdout(down_buffer):
-            alembic_command.downgrade(cfg, "947a2d2f94f7:e9a7a54c450e", sql=True)
+            alembic_command.downgrade(cfg, "8a441b7a7554:947a2d2f94f7", sql=True)
         rendered_downgrade = down_buffer.getvalue()
-        self.assertIn("DROP INDEX uq_citations_message_id_citation_number", rendered_downgrade)
-        self.assertIn("ALTER TABLE citations DROP COLUMN citation_number", rendered_downgrade)
+        self.assertIn("DROP INDEX uq_messages_conversation_id_client_message_id", rendered_downgrade)
+        self.assertIn("ALTER TABLE messages DROP COLUMN client_message_id", rendered_downgrade)
 
     def test_alembic_upgrade_and_downgrade_on_isolated_sqlite_db(self) -> None:
-        """Verify Alembic upgrade and downgrade cleanly apply and revert Stage 2.1 and Stage 5 columns."""
+        """Verify Alembic upgrade and downgrade cleanly apply and revert Stage 2.1, Stage 5, and idempotency columns."""
         import tempfile
 
         alembic_ini = BACKEND_DIR / "alembic.ini"
@@ -395,9 +404,19 @@ class TestAlembicConfiguration(unittest.TestCase):
                 cit_cols_before = {col["name"] for col in inspect(eng).get_columns("citations")}
                 self.assertNotIn("citation_number", cit_cols_before)
 
-                alembic_command.upgrade(cfg, "head")
+                alembic_command.upgrade(cfg, "947a2d2f94f7")
                 cit_cols_after = {col["name"] for col in inspect(eng).get_columns("citations")}
                 self.assertIn("citation_number", cit_cols_after)
+                msg_cols_before = {col["name"] for col in inspect(eng).get_columns("messages")}
+                self.assertNotIn("client_message_id", msg_cols_before)
+
+                alembic_command.upgrade(cfg, "head")
+                msg_cols_after = {col["name"] for col in inspect(eng).get_columns("messages")}
+                self.assertIn("client_message_id", msg_cols_after)
+
+                alembic_command.downgrade(cfg, "947a2d2f94f7")
+                msg_cols_reverted = {col["name"] for col in inspect(eng).get_columns("messages")}
+                self.assertNotIn("client_message_id", msg_cols_reverted)
 
                 alembic_command.downgrade(cfg, "e9a7a54c450e")
                 cit_cols_reverted = {col["name"] for col in inspect(eng).get_columns("citations")}

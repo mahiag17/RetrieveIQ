@@ -194,6 +194,12 @@ class Message(Base):
             name="valid_role",
         ),
         Index("ix_messages_conversation_id_created_at", "conversation_id", "created_at"),
+        Index(
+            "uq_messages_conversation_id_client_message_id",
+            "conversation_id",
+            "client_message_id",
+            unique=True,
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -209,6 +215,10 @@ class Message(Base):
     )
     role: Mapped[str] = mapped_column(String(32), nullable=False)
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    client_message_id: Mapped[str | None] = mapped_column(
+        String(128),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

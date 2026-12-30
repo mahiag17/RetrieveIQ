@@ -62,6 +62,7 @@ def _to_message_response(item: dict) -> MessageResponse:
         conversation_id=item["conversation_id"],
         role=item["role"],
         content=item["content"],
+        client_message_id=item.get("client_message_id"),
         citations=[MessageCitationResponse(**cit) for cit in item["citations"]],
         created_at=item["created_at"],
     )
@@ -316,8 +317,10 @@ def create_message_endpoint(
             candidate_k=payload.candidate_k,
             doc_id=payload.doc_id,
             max_retries=payload.max_retries,
+            client_message_id=payload.client_message_id,
+            retry_message_id=payload.retry_message_id,
         )
-    except ConversationNotFoundError as exc:
+    except (ConversationNotFoundError, MessageNotFoundError) as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
 
 from app.agent.state import DEFAULT_MAX_RETRIES, AgentState
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ABSTENTION_ANSWER = (
     "Insufficient verified evidence: the retrieved research-paper passages do not "
@@ -30,6 +33,22 @@ def _unimplemented_node(node_name: str) -> NodeCallable:
 def default_abstain_node(state: AgentState) -> dict[str, Any]:
     """Produce a safe abstention response when sufficient evidence is unavailable."""
     reason = state.get("grade_reason") or "Evidence remained insufficient after retrieval."
+    retry_count = int(state.get("retry_count", 0))
+    max_retries = int(state.get("max_retries", DEFAULT_MAX_RETRIES))
+    if retry_count >= max_retries and not state.get("abstained"):
+        logger.info(
+            "Agent reached maximum retry limit (%d/%d); final abstention reason=%r",
+            retry_count,
+            max_retries,
+            reason,
+        )
+    else:
+        logger.info(
+            "Agent final abstention: retry_count=%d/%d reason=%r",
+            retry_count,
+            max_retries,
+            reason,
+        )
     return {
         "final_answer": DEFAULT_ABSTENTION_ANSWER,
         "citations": [],

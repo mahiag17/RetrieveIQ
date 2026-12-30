@@ -265,6 +265,16 @@ class MessageCreateRequest(BaseModel):
         le=2,
         description="Optional query rewrite retry cap (0–2).",
     )
+    client_message_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=128,
+        description="Optional client-generated idempotency key reused when retrying.",
+    )
+    retry_message_id: UUID | None = Field(
+        default=None,
+        description="Optional existing user message UUID in the same conversation to retry.",
+    )
 
     @field_validator("content")
     @classmethod
@@ -291,14 +301,14 @@ class MessageCreateRequest(BaseModel):
             raise ValueError(f"top_k must not exceed {max_top_k}.")
         return value
 
-    @field_validator("doc_id")
+    @field_validator("doc_id", "client_message_id")
     @classmethod
-    def _validate_msg_doc_id(cls, value: str | None) -> str | None:
+    def _validate_msg_optional_slug(cls, value: str | None) -> str | None:
         if value is None:
             return None
         stripped = value.strip()
         if not stripped:
-            raise ValueError("doc_id must not be empty when provided.")
+            raise ValueError("Optional string identifier must not be empty when provided.")
         return stripped
 
 
@@ -309,6 +319,7 @@ class MessageResponse(BaseModel):
     conversation_id: UUID
     role: Literal["user", "assistant", "system"]
     content: str
+    client_message_id: str | None = None
     citations: list[MessageCitationResponse] = Field(default_factory=list)
     created_at: datetime
 

@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from typing import Any, Literal, TypedDict
 
+from app.config import get_settings
 from app.retrieval.dense import RetrievedPassage
 from app.retrieval.dispatcher import RetrievalMethod
-from app.retrieval.hybrid import DEFAULT_CANDIDATE_K
 
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_AGENT_METHOD = RetrievalMethod.HYBRID_RERANK.value
-DEFAULT_AGENT_TOP_K = 5
-DEFAULT_AGENT_CANDIDATE_K = DEFAULT_CANDIDATE_K
+DEFAULT_AGENT_TOP_K = 10
+DEFAULT_AGENT_CANDIDATE_K = 40
+DEFAULT_MAX_ACCUMULATED_EVIDENCE = 24
 
 EvidenceGrade = Literal["sufficient", "insufficient"]
 
@@ -43,11 +44,13 @@ class AgentState(TypedDict, total=False):
 
     # Distinct evidence-tracking state fields:
     current_passages: list[RetrievedPassage]
+    accumulated_passages: list[RetrievedPassage]
     retrieved_chunk_pool: dict[str, RetrievedPassage]
     accepted_passages: list[RetrievedPassage]
 
     evidence_grade: EvidenceGrade
     grade_reason: str
+    missing_subtopics: list[str]
 
     raw_answer: str
     final_answer: str
@@ -62,7 +65,7 @@ def create_initial_state(
     *,
     doc_id: str | None = None,
     retrieval_method: RetrievalMethod | str = DEFAULT_AGENT_METHOD,
-    top_k: int = DEFAULT_AGENT_TOP_K,
+    top_k: int | None = None,
     candidate_k: int = DEFAULT_AGENT_CANDIDATE_K,
     max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> AgentState:
@@ -84,7 +87,15 @@ def create_initial_state(
     else:
         raise ValueError(f"Invalid retrieval_method: {retrieval_method!r}.")
 
-    resolved_top_k = _validate_positive_int(top_k, "top_k")
+    max_top_k = max(1, int(get_settings().retrieval_max_top_k))
+    if top_k is None:
+        resolved_top_k = min(DEFAULT_AGENT_TOP_K, max_top_k)
+    else:
+        resolved_top_k = _validate_positive_int(top_k, "top_k")
+        if resolved_top_k > max_top_k:
+            raise ValueError(
+                f"top_k ({resolved_top_k}) cannot exceed configured retrieval_max_top_k ({max_top_k})."
+            )
     resolved_candidate_k = _validate_positive_int(candidate_k, "candidate_k")
     resolved_max_retries = _validate_non_negative_int(max_retries, "max_retries")
 
@@ -99,9 +110,12 @@ def create_initial_state(
         "max_retries": resolved_max_retries,
         "query_history": [],
         "current_passages": [],
+        "accumulated_passages": [],
         "retrieved_chunk_pool": {},
         "accepted_passages": [],
+        "evidence_grade": "insufficient",
         "grade_reason": "",
+        "missing_subtopics": [],
         "raw_answer": "",
         "final_answer": "",
         "citations": [],

@@ -55,12 +55,32 @@ def parse_rewritten_query(raw_text: str) -> str:
             ) from exc
         if not isinstance(payload, dict):
             raise RewriterError("Query rewriter JSON root must be an object.")
-        candidate = payload.get("rewritten_query")
+        candidate = payload.get("rewritten_query") or payload.get("query")
         if not isinstance(candidate, str) or not candidate.strip():
             raise RewriterError(
                 "Query rewriter JSON must contain a non-empty 'rewritten_query' string."
             )
         return _WHITESPACE_RE.sub(" ", candidate.strip())
+
+    # If the model wrapped JSON with surrounding prose, try extracting the JSON object cleanly.
+    brace_start = cleaned.find("{")
+    brace_end = cleaned.rfind("}")
+    if brace_start != -1 and brace_end > brace_start:
+        snippet = cleaned[brace_start : brace_end + 1]
+        try:
+            embedded = json.loads(snippet)
+        except json.JSONDecodeError as exc:
+            raise RewriterError(
+                f"Query rewriter returned malformed embedded JSON: {exc}"
+            ) from exc
+        if isinstance(embedded, dict):
+            candidate = embedded.get("rewritten_query") or embedded.get("query")
+            if isinstance(candidate, str) or candidate is not None:
+                if not isinstance(candidate, str) or not candidate.strip():
+                    raise RewriterError(
+                        "Query rewriter JSON must contain a non-empty 'rewritten_query' string."
+                    )
+                return _WHITESPACE_RE.sub(" ", candidate.strip())
 
     # Allow plain single-string response if caller stub returns direct query text.
     normalized = _WHITESPACE_RE.sub(" ", cleaned)
