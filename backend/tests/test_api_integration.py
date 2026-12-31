@@ -332,6 +332,9 @@ class TestPhase8EndToEndIntegration(unittest.TestCase):
 
         expected_operations = {
             "/health": {"get": {"200"}},
+            "/auth/register": {"post": {"201", "409", "422", "503"}},
+            "/auth/login": {"post": {"200", "401", "422", "503"}},
+            "/auth/me": {"get": {"200", "401", "503"}},
             "/chat": {"post": {"200", "422", "502", "503"}},
             "/documents": {"get": {"200", "422", "503"}, "post": {"202", "400", "409", "413", "422", "503"}},
             "/documents/{doc_id}": {"get": {"200", "404", "422", "503"}, "delete": {"200", "404", "409", "422", "503"}},

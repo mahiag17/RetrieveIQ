@@ -475,3 +475,80 @@ class EvaluationQuestionListResponse(BaseModel):
     total: int = Field(..., ge=0)
     limit: int = Field(..., ge=1)
     offset: int = Field(..., ge=0)
+
+
+class AuthRegisterRequest(BaseModel):
+    """Request payload for POST /auth/register."""
+
+    email: str = Field(
+        ...,
+        min_length=3,
+        max_length=320,
+        description="User email address (normalized to lowercase).",
+    )
+    password: str = Field(
+        ...,
+        min_length=8,
+        max_length=128,
+        description="Account password (8–128 characters).",
+    )
+
+    @field_validator("email")
+    @classmethod
+    def _normalize_register_email(cls, value: str) -> str:
+        from app.services.auth import normalize_email
+
+        return normalize_email(value)
+
+    @field_validator("password")
+    @classmethod
+    def _validate_register_password(cls, value: str) -> str:
+        from app.auth.passwords import validate_password_strength
+
+        return validate_password_strength(value)
+
+
+class AuthLoginRequest(BaseModel):
+    """Request payload for POST /auth/login."""
+
+    email: str = Field(
+        ...,
+        min_length=1,
+        max_length=320,
+        description="Registered user email address.",
+    )
+    password: str = Field(
+        ...,
+        min_length=1,
+        max_length=128,
+        description="User account password.",
+    )
+
+    @field_validator("email")
+    @classmethod
+    def _normalize_login_email(cls, value: str) -> str:
+        stripped = value.strip().lower()
+        if not stripped:
+            raise ValueError("email must not be empty or whitespace-only.")
+        return stripped
+
+
+class UserPublicResponse(BaseModel):
+    """Safe public user representation (never includes password_hash)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    email: str
+    is_active: bool
+    role: str
+    created_at: datetime
+
+
+class AuthTokenResponse(BaseModel):
+    """Bearer access token response returned on registration and login."""
+
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    expires_in: int = Field(..., ge=1)
+    user: UserPublicResponse

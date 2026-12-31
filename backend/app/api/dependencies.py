@@ -5,12 +5,17 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import lru_cache
 
-from fastapi import Depends
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.agent.grader import BaseEvidenceGrader, GeminiEvidenceGrader
 from app.agent.rewriter import BaseQueryRewriter, GeminiQueryRewriter
+from app.auth.jwt import TokenConfigurationError, TokenValidationError, decode_access_token
 from app.citations.verifier import CitationVerifier
+from app.config import Settings, get_settings
 from app.db.models import User
 from app.db.session import SessionLocal, get_db
 from app.llm.base import BaseLLM
@@ -111,6 +116,61 @@ def get_citation_verifier() -> CitationVerifier:
     return CitationVerifier()
 
 
-def get_current_user(db: Session = Depends(get_db)) -> User:
-    """Return the active user, resolving the persistent guest user until auth is added."""
+_bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def get_guest_user(db: Session = Depends(get_db)) -> User:
+    """Explicitly resolve the shared guest user for legacy unauthenticated routes (pre-Stage 10.5)."""
     return get_or_create_guest_user(db)
+
+
+def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> User:
+    """Authenticate bearer JWT, verify user status & token_version, and return ``User``."""
+    auth_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired authentication token.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+    if (
+        credentials is None
+        or credentials.scheme.lower() != "bearer"
+        or not credentials.credentials
+        or not credentials.credentials.strip()
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    try:
+        token_payload = decode_access_token(credentials.credentials, settings=settings)
+    except TokenConfigurationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication service is not configured.",
+        ) from exc
+    except TokenValidationError as exc:
+        raise auth_error from exc
+
+    try:
+        user = db.execute(
+            select(User).where(User.id == token_payload.user_id)
+        ).scalar_one_or_none()
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable while verifying authentication.",
+        ) from exc
+
+    if user is None or not user.is_active:
+        raise auth_error
+    if user.token_version != token_payload.token_version:
+        raise auth_error
+
+    return user

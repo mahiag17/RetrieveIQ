@@ -11,8 +11,8 @@ from app.agent.grader import BaseEvidenceGrader
 from app.agent.rewriter import BaseQueryRewriter
 from app.api.dependencies import (
     get_citation_verifier,
-    get_current_user,
     get_evidence_grader,
+    get_guest_user,
     get_llm,
     get_query_rewriter,
     get_retrieval_dispatcher,
@@ -80,7 +80,7 @@ def _to_message_response(item: dict) -> MessageResponse:
 def create_conversation_endpoint(
     payload: ConversationCreateRequest | None = Body(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_guest_user),
 ) -> ConversationResponse:
     """Create a conversation owned by the active user (guest user until auth is added)."""
     title = payload.title if payload is not None else None
@@ -106,7 +106,7 @@ def list_conversations_endpoint(
     limit: int = Query(default=20, ge=1, le=100, description="Page size (1–100)."),
     offset: int = Query(default=0, ge=0, description="Number of conversations to skip."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_guest_user),
 ) -> ConversationListResponse:
     """Return paginated conversations ordered by most recently updated."""
     try:
@@ -141,7 +141,7 @@ def list_conversations_endpoint(
 def get_conversation_endpoint(
     conversation_id: UUID = ApiPath(..., description="Conversation UUID."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_guest_user),
 ) -> ConversationResponse:
     """Return metadata and message count for a conversation owned by the active user."""
     try:
@@ -175,7 +175,7 @@ def get_conversation_endpoint(
 def delete_conversation_endpoint(
     conversation_id: UUID = ApiPath(..., description="Conversation UUID."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_guest_user),
 ) -> ConversationDeleteResponse:
     """Delete an owned conversation cleanly."""
     try:
@@ -211,7 +211,7 @@ def list_messages_endpoint(
     limit: int = Query(default=50, ge=1, le=200, description="Page size (1–200)."),
     offset: int = Query(default=0, ge=0, description="Number of messages to skip."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_guest_user),
 ) -> MessageListResponse:
     """Return ordered messages and persisted citations for an owned conversation."""
     try:
@@ -255,7 +255,7 @@ def get_message_endpoint(
     conversation_id: UUID = ApiPath(..., description="Conversation UUID."),
     message_id: UUID = ApiPath(..., description="Message UUID."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_guest_user),
 ) -> MessageResponse:
     """Fetch a single message strictly verifying both conversation and user ownership."""
     try:
@@ -293,7 +293,7 @@ def create_message_endpoint(
     payload: MessageCreateRequest,
     conversation_id: UUID = ApiPath(..., description="Conversation UUID."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_guest_user),
     dispatcher: RetrievalDispatcher = Depends(get_retrieval_dispatcher),
     grader: BaseEvidenceGrader = Depends(get_evidence_grader),
     rewriter: BaseQueryRewriter = Depends(get_query_rewriter),

@@ -78,7 +78,15 @@ class TestDatabaseSchemaAndModels(unittest.TestCase):
         self.assertEqual(set(Base.metadata.tables.keys()), EXPECTED_TABLES)
 
         expected_columns = {
-            "users": {"id", "email", "password_hash", "created_at"},
+            "users": {
+                "id",
+                "email",
+                "password_hash",
+                "is_active",
+                "role",
+                "token_version",
+                "created_at",
+            },
             "documents": {
                 "id",
                 "user_id",
@@ -357,9 +365,9 @@ class TestAlembicConfiguration(unittest.TestCase):
 
         script_dir = ScriptDirectory.from_config(cfg)
         heads = script_dir.get_heads()
-        self.assertEqual(heads, ["8a441b7a7554"])
-        head_rev = script_dir.get_revision("8a441b7a7554")
-        self.assertEqual(head_rev.down_revision, "947a2d2f94f7")
+        self.assertEqual(heads, ["c03b8e2d403b"])
+        head_rev = script_dir.get_revision("c03b8e2d403b")
+        self.assertEqual(head_rev.down_revision, "8a441b7a7554")
 
         sql_buffer = io.StringIO()
         with redirect_stdout(sql_buffer):
@@ -374,13 +382,17 @@ class TestAlembicConfiguration(unittest.TestCase):
         self.assertIn("uq_citations_message_id_citation_number", rendered_upgrade)
         self.assertIn("ALTER TABLE messages ADD COLUMN client_message_id VARCHAR(128)", rendered_upgrade)
         self.assertIn("uq_messages_conversation_id_client_message_id", rendered_upgrade)
+        self.assertIn("ALTER TABLE users ADD COLUMN is_active BOOLEAN", rendered_upgrade)
+        self.assertIn("ALTER TABLE users ADD COLUMN role VARCHAR(32)", rendered_upgrade)
+        self.assertIn("ALTER TABLE users ADD COLUMN token_version INTEGER", rendered_upgrade)
 
         down_buffer = io.StringIO()
         with redirect_stdout(down_buffer):
-            alembic_command.downgrade(cfg, "8a441b7a7554:947a2d2f94f7", sql=True)
+            alembic_command.downgrade(cfg, "c03b8e2d403b:8a441b7a7554", sql=True)
         rendered_downgrade = down_buffer.getvalue()
-        self.assertIn("DROP INDEX uq_messages_conversation_id_client_message_id", rendered_downgrade)
-        self.assertIn("ALTER TABLE messages DROP COLUMN client_message_id", rendered_downgrade)
+        self.assertIn("ALTER TABLE users DROP COLUMN token_version", rendered_downgrade)
+        self.assertIn("ALTER TABLE users DROP COLUMN role", rendered_downgrade)
+        self.assertIn("ALTER TABLE users DROP COLUMN is_active", rendered_downgrade)
 
     def test_alembic_upgrade_and_downgrade_on_isolated_sqlite_db(self) -> None:
         """Verify Alembic upgrade and downgrade cleanly apply and revert Stage 2.1, Stage 5, and idempotency columns."""
@@ -410,9 +422,21 @@ class TestAlembicConfiguration(unittest.TestCase):
                 msg_cols_before = {col["name"] for col in inspect(eng).get_columns("messages")}
                 self.assertNotIn("client_message_id", msg_cols_before)
 
-                alembic_command.upgrade(cfg, "head")
+                alembic_command.upgrade(cfg, "8a441b7a7554")
                 msg_cols_after = {col["name"] for col in inspect(eng).get_columns("messages")}
                 self.assertIn("client_message_id", msg_cols_after)
+                user_cols_before = {col["name"] for col in inspect(eng).get_columns("users")}
+                self.assertNotIn("is_active", user_cols_before)
+
+                alembic_command.upgrade(cfg, "head")
+                user_cols_after = {col["name"] for col in inspect(eng).get_columns("users")}
+                self.assertTrue({"is_active", "role", "token_version"}.issubset(user_cols_after))
+
+                alembic_command.downgrade(cfg, "8a441b7a7554")
+                user_cols_reverted = {col["name"] for col in inspect(eng).get_columns("users")}
+                self.assertNotIn("is_active", user_cols_reverted)
+                self.assertNotIn("role", user_cols_reverted)
+                self.assertNotIn("token_version", user_cols_reverted)
 
                 alembic_command.downgrade(cfg, "947a2d2f94f7")
                 msg_cols_reverted = {col["name"] for col in inspect(eng).get_columns("messages")}

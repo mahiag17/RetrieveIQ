@@ -23,8 +23,8 @@ from app.agent.grader import BaseEvidenceGrader, EvidenceGradingResult  # noqa: 
 from app.agent.rewriter import BaseQueryRewriter  # noqa: E402
 from app.api.dependencies import (  # noqa: E402
     get_citation_verifier,
-    get_current_user,
     get_evidence_grader,
+    get_guest_user,
     get_llm,
     get_query_rewriter,
     get_retrieval_dispatcher,
@@ -121,7 +121,7 @@ class TestConversationsAPI(unittest.TestCase):
                 with self.SessionFactory() as db:
                     return db.get(User, active_user_id)
 
-            app.dependency_overrides[get_current_user] = _override_user
+            app.dependency_overrides[get_guest_user] = _override_user
 
         return TestClient(app)
 
@@ -437,7 +437,7 @@ class TestConversationsAPI(unittest.TestCase):
                 raise
 
         app.dependency_overrides[get_db] = _failing_db
-        app.dependency_overrides[get_current_user] = lambda: fake_user
+        app.dependency_overrides[get_guest_user] = lambda: fake_user
         client = TestClient(app)
 
         try:
