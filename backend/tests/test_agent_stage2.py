@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,7 @@ class _SequenceDispatcher:
         question: str,
         db_session: Any,
         *,
+        user_id: Any = None,
         top_k: int = 5,
         candidate_k: int = 20,
         doc_id: str | None = None,
@@ -222,9 +224,10 @@ class TestAgentStage2Workflow(unittest.TestCase):
             rewriter=rewriter,
             llm=llm,
         )
+        uid = uuid.uuid4()
         return graph.invoke(
-            create_initial_state(question, top_k=5, candidate_k=20, max_retries=2),
-            config={"configurable": {"db_session": object()}},
+            create_initial_state(question, user_id=uid, top_k=5, candidate_k=20, max_retries=2),
+            config={"configurable": {"db_session": object(), "authenticated_user_id": str(uid)}},
         )
 
     def test_sufficient_first_attempt_zero_rewrites_and_filters_rejected_passages(self) -> None:
@@ -520,10 +523,17 @@ class TestAgentStage2Workflow(unittest.TestCase):
             generate_node=make_generate_node(_SpyLLM()),
             verify_node=make_verify_citations_node(),
         )
+        uid = uuid.uuid4()
         with self.assertRaises(AgentNodeError):
             buggy_graph.invoke(
-                create_initial_state("Question?"),
-                config={"configurable": {"db_session": object(), "conversation_id": "conv-bug"}},
+                create_initial_state("Question?", user_id=uid),
+                config={
+                    "configurable": {
+                        "db_session": object(),
+                        "conversation_id": "conv-bug",
+                        "authenticated_user_id": str(uid),
+                    }
+                },
             )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import sys
 import tempfile
 import unittest
@@ -33,15 +34,17 @@ from app.api.dependencies import (  # noqa: E402
     get_retrieval_dispatcher,
     get_vector_store,
 )
+from app.auth import create_access_token, hash_password  # noqa: E402
 from app.citations.verifier import CitationVerifier  # noqa: E402
 from app.config import Settings, get_settings  # noqa: E402
 from app.db.base import Base  # noqa: E402
-from app.db.models import DocumentChunk, EvaluationRun  # noqa: E402
+from app.db.models import Document, DocumentChunk, EvaluationRun, User  # noqa: E402
 from app.db.session import create_db_engine, get_db  # noqa: E402
 from app.llm.base import BaseLLM  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.retrieval.dense import RetrievedPassage  # noqa: E402
 from app.retrieval.dispatcher import RetrievalDispatcher  # noqa: E402
+from app.retrieval.tenant import document_access_filter  # noqa: E402
 
 
 def _make_pdf_bytes(pages: list[str]) -> bytes:
@@ -92,11 +95,16 @@ class _DBBackedDispatcher(RetrievalDispatcher):
         method: str = "hybrid_rerank",
         question: str,
         db_session: Session,
+        user_id: Any = None,
         top_k: int = 5,
         candidate_k: int = 20,
         doc_id: str | None = None,
     ) -> list[RetrievedPassage]:
-        stmt = select(DocumentChunk)
+        stmt = (
+            select(DocumentChunk)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(document_access_filter(user_id))
+        )
         if doc_id is not None:
             stmt = stmt.where(DocumentChunk.doc_id == doc_id)
         chunks = db_session.execute(stmt.limit(top_k)).scalars().all()
@@ -119,10 +127,15 @@ class _DBBackedDenseRetriever:
         question: str,
         db: Session,
         *,
+        user_id: Any = None,
         top_k: int = 5,
         doc_id: str | None = None,
     ) -> list[RetrievedPassage]:
-        stmt = select(DocumentChunk)
+        stmt = (
+            select(DocumentChunk)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(document_access_filter(user_id))
+        )
         if doc_id is not None:
             stmt = stmt.where(DocumentChunk.doc_id == doc_id)
         chunks = db.execute(stmt.limit(top_k)).scalars().all()
@@ -189,7 +202,18 @@ class TestPhase8EndToEndIntegration(unittest.TestCase):
 
     def test_cross_router_flow_health_documents_conversations_chat_and_evaluations(self) -> None:
         run_id = uuid.uuid4()
+        user_id = uuid.uuid4()
         with self.SessionFactory() as db:
+            db.add(
+                User(
+                    id=user_id,
+                    email="integration-user@retrieveiq.local",
+                    password_hash=hash_password("StrongPass123!"),
+                    is_active=True,
+                    role="user",
+                    token_version=0,
+                )
+            )
             db.add(
                 EvaluationRun(
                     id=run_id,
@@ -215,7 +239,19 @@ class TestPhase8EndToEndIntegration(unittest.TestCase):
             db.commit()
 
         store = _InMemoryVectorStore()
-        settings = Settings(upload_dir=str(self.upload_dir), max_upload_size_bytes=5 * 1024 * 1024)
+        settings = Settings(
+            _env_file=None,
+            app_env="test",
+            jwt_secret_key=secrets.token_urlsafe(48),
+            upload_dir=str(self.upload_dir),
+            max_upload_size_bytes=5 * 1024 * 1024,
+        )
+        token, _ = create_access_token(
+            user_id=user_id,
+            token_version=0,
+            settings=settings,
+        )
+        auth_headers = {"Authorization": f"Bearer {token}"}
         app = create_app()
 
         def _override_db():
@@ -249,42 +285,60 @@ class TestPhase8EndToEndIntegration(unittest.TestCase):
         pdf_bytes = _make_pdf_bytes(["Hybrid retrieval fuses BM25 and dense rankings using RRF."])
         up_resp = client.post(
             "/documents",
+            headers=auth_headers,
             files={"file": ("fusion.pdf", pdf_bytes, "application/pdf")},
             data={"doc_id": "fusion_doc", "title": "Fusion Paper"},
         )
         self.assertEqual(up_resp.status_code, 202)
-        self.assertEqual(client.get("/documents/fusion_doc/status").json()["status"], "completed")
-        self.assertEqual(client.get("/documents").json()["total"], 1)
+        uploaded_doc_id = up_resp.json()["doc_id"]
+        self.assertTrue(uploaded_doc_id.startswith("fusion_doc_"))
+        self.assertEqual(
+            client.get(f"/documents/{uploaded_doc_id}/status", headers=auth_headers).json()["status"],
+            "completed",
+        )
+        self.assertEqual(client.get("/documents", headers=auth_headers).json()["total"], 1)
 
         # 3. Create conversation & ask agent question citing uploaded document
-        convo_id = client.post("/conversations", json={"title": "Fusion Q&A"}).json()["id"]
+        convo_id = client.post("/conversations", headers=auth_headers, json={"title": "Fusion Q&A"}).json()["id"]
         turn_resp = client.post(
             f"/conversations/{convo_id}/messages",
+            headers=auth_headers,
             json={"role": "user", "content": "How does hybrid retrieval fuse rankings?"},
         )
         self.assertEqual(turn_resp.status_code, 201)
         turn = turn_resp.json()
         self.assertFalse(turn["abstained"])
         self.assertEqual(len(turn["citations"]), 1)
-        self.assertEqual(turn["citations"][0]["doc_id"], "fusion_doc")
+        self.assertEqual(turn["citations"][0]["doc_id"], uploaded_doc_id)
         self.assertEqual(turn["citations"][0]["document_title"], "Fusion Paper")
         self.assertEqual(turn["citations"][0]["citation_number"], 1)
 
-        # 4. Existing stateless /chat endpoint remains intact and cites same uploaded document
-        chat_resp = client.post("/chat", json={"question": "What does Fusion Paper say?", "top_k": 3})
+        # 4. Authenticated /chat endpoint retrieves user's private doc and shared benchmarks
+        chat_resp = client.post("/chat", headers=auth_headers, json={"question": "What does Fusion Paper say?", "top_k": 3})
         self.assertEqual(chat_resp.status_code, 200)
-        self.assertEqual(chat_resp.json()["citations"][0]["doc_id"], "fusion_doc")
+        self.assertEqual(chat_resp.json()["citations"][0]["doc_id"], uploaded_doc_id)
 
-        # 5. Evaluations endpoints coexist without modifying evaluation rows
-        self.assertEqual(client.get("/evaluations").json()["total"], 1)
-        self.assertEqual(client.get(f"/evaluations/{run_id}/summary").json()["paired_comparison"]["common_ok_question_count"], 1)
-        self.assertEqual(client.get(f"/evaluations/{run_id}/questions").json()["total"], 1)
+        # 5. Authenticated evaluations endpoints read shared runs cleanly without modifying rows
+        self.assertEqual(client.get("/evaluations", headers=auth_headers).json()["total"], 1)
+        self.assertEqual(client.get(f"/evaluations/{run_id}/summary", headers=auth_headers).json()["paired_comparison"]["common_ok_question_count"], 1)
+        self.assertEqual(client.get(f"/evaluations/{run_id}/questions", headers=auth_headers).json()["total"], 1)
 
         # 6. Delete document & conversation cleanly
-        self.assertTrue(client.delete("/documents/fusion_doc").json()["deleted"])
-        self.assertTrue(client.delete(f"/conversations/{convo_id}").json()["deleted"])
+        self.assertTrue(client.delete(f"/documents/{uploaded_doc_id}", headers=auth_headers).json()["deleted"])
+        self.assertTrue(client.delete(f"/conversations/{convo_id}", headers=auth_headers).json()["deleted"])
 
     def test_consistent_503_on_database_errors_across_all_phase8_routers(self) -> None:
+        settings = Settings(
+            _env_file=None,
+            app_env="test",
+            jwt_secret_key=secrets.token_urlsafe(48),
+        )
+        token, _ = create_access_token(
+            user_id=uuid.uuid4(),
+            token_version=0,
+            settings=settings,
+        )
+        auth_headers = {"Authorization": f"Bearer {token}"}
         app = create_app()
 
         class _BrokenDB:
@@ -301,6 +355,7 @@ class TestPhase8EndToEndIntegration(unittest.TestCase):
                 return None
 
         app.dependency_overrides[get_db] = lambda: _BrokenDB()
+        app.dependency_overrides[get_settings] = lambda: settings
         client = TestClient(app)
 
         sample_uuid = uuid.uuid4()
@@ -321,7 +376,11 @@ class TestPhase8EndToEndIntegration(unittest.TestCase):
             ("GET", f"/evaluations/{sample_uuid}/questions"),
         ):
             with self.subTest(method=method, path=path):
-                resp = client.request(method, path)
+                resp = client.request(
+                    method,
+                    path,
+                    headers=auth_headers,
+                )
                 self.assertEqual(resp.status_code, 503)
                 self.assertIn("detail", resp.json())
 
@@ -335,18 +394,18 @@ class TestPhase8EndToEndIntegration(unittest.TestCase):
             "/auth/register": {"post": {"201", "409", "422", "503"}},
             "/auth/login": {"post": {"200", "401", "422", "503"}},
             "/auth/me": {"get": {"200", "401", "503"}},
-            "/chat": {"post": {"200", "422", "502", "503"}},
-            "/documents": {"get": {"200", "422", "503"}, "post": {"202", "400", "409", "413", "422", "503"}},
-            "/documents/{doc_id}": {"get": {"200", "404", "422", "503"}, "delete": {"200", "404", "409", "422", "503"}},
-            "/documents/{doc_id}/status": {"get": {"200", "404", "422", "503"}},
-            "/conversations": {"get": {"200", "422", "503"}, "post": {"201", "422", "503"}},
-            "/conversations/{conversation_id}": {"get": {"200", "404", "422", "503"}, "delete": {"200", "404", "422", "503"}},
-            "/conversations/{conversation_id}/messages": {"get": {"200", "404", "422", "503"}, "post": {"201", "404", "422", "502", "503"}},
-            "/conversations/{conversation_id}/messages/{message_id}": {"get": {"200", "404", "422", "503"}},
-            "/evaluations": {"get": {"200", "422", "503"}},
-            "/evaluations/{run_id}": {"get": {"200", "404", "422", "503"}},
-            "/evaluations/{run_id}/summary": {"get": {"200", "404", "422", "503"}},
-            "/evaluations/{run_id}/questions": {"get": {"200", "404", "422", "503"}},
+            "/chat": {"post": {"200", "401", "422", "502", "503"}},
+            "/documents": {"get": {"200", "401", "422", "503"}, "post": {"202", "400", "401", "409", "413", "422", "503"}},
+            "/documents/{doc_id}": {"get": {"200", "401", "404", "422", "503"}, "delete": {"200", "401", "403", "404", "409", "422", "503"}},
+            "/documents/{doc_id}/status": {"get": {"200", "401", "404", "422", "503"}},
+            "/conversations": {"get": {"200", "401", "422", "503"}, "post": {"201", "401", "422", "503"}},
+            "/conversations/{conversation_id}": {"get": {"200", "401", "404", "422", "503"}, "delete": {"200", "401", "404", "422", "503"}},
+            "/conversations/{conversation_id}/messages": {"get": {"200", "401", "404", "422", "503"}, "post": {"201", "401", "404", "422", "502", "503"}},
+            "/conversations/{conversation_id}/messages/{message_id}": {"get": {"200", "401", "404", "422", "503"}},
+            "/evaluations": {"get": {"200", "401", "422", "503"}},
+            "/evaluations/{run_id}": {"get": {"200", "401", "404", "422", "503"}},
+            "/evaluations/{run_id}/summary": {"get": {"200", "401", "404", "422", "503"}},
+            "/evaluations/{run_id}/questions": {"get": {"200", "401", "404", "422", "503"}},
         }
 
         self.assertEqual(set(paths.keys()), set(expected_operations.keys()))

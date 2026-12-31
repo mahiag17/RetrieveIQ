@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from enum import Enum
 from typing import Any
 
@@ -19,6 +20,11 @@ from app.retrieval.reranker import (
     CrossEncoderReranker,
     RerankerConfigurationError,
     RerankingError,
+)
+from app.retrieval.tenant import (
+    MissingTenantContextError,
+    parse_tenant_user_id,
+    validate_qdrant_filter,
 )
 
 
@@ -114,26 +120,15 @@ class RetrievalDispatcher:
         question: str,
         db_session: Session,
         *,
+        user_id: uuid.UUID | str | None = None,
         top_k: int | None = None,
         candidate_k: int | None = None,
         doc_id: str | None = None,
+        query_filter: Any | None = None,
     ) -> list[RetrievedPassage]:
-        """Execute the requested retrieval strategy and return ranked passages.
-
-        Args:
-            method: Retrieval strategy (``bm25``, ``dense``, ``hybrid``, or
-                ``hybrid_rerank``).
-            question: Non-empty natural-language query string.
-            db_session: SQLAlchemy session forwarded to PostgreSQL-backed retrievers.
-            top_k: Final number of passages to return (defaults to settings).
-            candidate_k: Candidate pool size used by ``hybrid`` and ``hybrid_rerank``.
-            doc_id: Optional document identifier filter forwarded to retrievers.
-
-        Returns:
-            List of ``RetrievedPassage`` dictionaries with preserved provenance and
-            method-specific scores.
-        """
+        """Execute a tenant-isolated retrieval strategy for ``user_id``."""
         resolved_method = _normalize_method(method)
+        resolved_uid = parse_tenant_user_id(user_id)
 
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question must be a non-empty string.")
@@ -157,55 +152,213 @@ class RetrievalDispatcher:
                 )
             normalized_doc_id = doc_id.strip()
 
+        resolved_filter = validate_qdrant_filter(query_filter)
+
         if resolved_method is RetrievalMethod.BM25:
             return self._run_bm25(
                 normalized_question,
                 db_session=db_session,
+                user_id=resolved_uid,
                 top_k=resolved_top_k,
                 doc_id=normalized_doc_id,
+                query_filter=resolved_filter,
             )
 
         if resolved_method is RetrievalMethod.DENSE:
             return self._run_dense(
                 normalized_question,
                 db_session=db_session,
+                user_id=resolved_uid,
                 top_k=resolved_top_k,
                 doc_id=normalized_doc_id,
+                query_filter=resolved_filter,
             )
 
         if resolved_method is RetrievalMethod.HYBRID:
             return self._run_hybrid(
                 normalized_question,
                 db_session=db_session,
+                user_id=resolved_uid,
                 top_k=resolved_top_k,
                 candidate_k=resolved_candidate_k,
                 doc_id=normalized_doc_id,
+                query_filter=resolved_filter,
             )
 
         return self._run_hybrid_rerank(
             normalized_question,
             db_session=db_session,
+            user_id=resolved_uid,
             top_k=resolved_top_k,
             candidate_k=resolved_candidate_k,
             doc_id=normalized_doc_id,
+            query_filter=resolved_filter,
         )
+
+    def retrieve_unrestricted_for_benchmark(
+        self,
+        method: RetrievalMethod | str,
+        question: str,
+        db_session: Session,
+        *,
+        top_k: int | None = None,
+        candidate_k: int | None = None,
+        doc_id: str | None = None,
+        trusted_benchmark: bool = True,
+    ) -> list[RetrievedPassage]:
+        """Explicit trusted internal benchmark retrieval without tenant filtering (CLI only)."""
+        if trusted_benchmark is not True:
+            raise MissingTenantContextError(
+                "retrieve_unrestricted_for_benchmark requires trusted_benchmark=True."
+            )
+        resolved_method = _normalize_method(method)
+
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("question must be a non-empty string.")
+        normalized_question = question.strip()
+
+        resolved_top_k = _validate_positive_int(
+            self.default_top_k if top_k is None else top_k, "top_k"
+        )
+        resolved_candidate_k = _validate_positive_int(
+            self.default_candidate_k if candidate_k is None else candidate_k,
+            "candidate_k",
+        )
+
+        normalized_doc_id: str | None = None
+        if doc_id is not None:
+            if not isinstance(doc_id, str) or not doc_id.strip():
+                raise ValueError(
+                    "doc_id filter must be a non-empty string when provided."
+                )
+            normalized_doc_id = doc_id.strip()
+
+        if resolved_method is RetrievalMethod.BM25:
+            try:
+                return list(
+                    self.bm25_retriever.retrieve_unrestricted_for_benchmark(
+                        normalized_question,
+                        db_session=db_session,
+                        top_k=resolved_top_k,
+                        doc_id=normalized_doc_id,
+                        trusted_benchmark=True,
+                    )
+                )
+            except BM25RetrievalError as exc:
+                raise RetrievalDispatcherError(
+                    f"BM25 retrieval failed in dispatcher: {exc}"
+                ) from exc
+            except Exception as exc:
+                raise RetrievalDispatcherError(
+                    f"Unexpected BM25 failure in dispatcher: {exc}"
+                ) from exc
+
+        if resolved_method is RetrievalMethod.DENSE:
+            try:
+                return list(
+                    self.dense_retriever.retrieve_unrestricted_for_benchmark(
+                        normalized_question,
+                        db_session=db_session,
+                        top_k=resolved_top_k,
+                        doc_id=normalized_doc_id,
+                        trusted_benchmark=True,
+                    )
+                )
+            except DenseRetrievalError as exc:
+                raise RetrievalDispatcherError(
+                    f"Dense retrieval failed in dispatcher: {exc}"
+                ) from exc
+            except Exception as exc:
+                raise RetrievalDispatcherError(
+                    f"Unexpected dense failure in dispatcher: {exc}"
+                ) from exc
+
+        if resolved_method is RetrievalMethod.HYBRID:
+            try:
+                return list(
+                    self.hybrid_retriever.retrieve_unrestricted_for_benchmark(
+                        normalized_question,
+                        db_session=db_session,
+                        top_k=resolved_top_k,
+                        candidate_k=resolved_candidate_k,
+                        doc_id=normalized_doc_id,
+                        trusted_benchmark=True,
+                    )
+                )
+            except HybridRetrievalError as exc:
+                raise RetrievalDispatcherError(
+                    f"Hybrid retrieval failed in dispatcher: {exc}"
+                ) from exc
+            except Exception as exc:
+                raise RetrievalDispatcherError(
+                    f"Unexpected hybrid failure in dispatcher: {exc}"
+                ) from exc
+
+        effective_candidate_k = max(resolved_candidate_k, resolved_top_k)
+        try:
+            candidates = self.hybrid_retriever.retrieve_unrestricted_for_benchmark(
+                normalized_question,
+                db_session=db_session,
+                top_k=effective_candidate_k,
+                candidate_k=effective_candidate_k,
+                doc_id=normalized_doc_id,
+                trusted_benchmark=True,
+            )
+        except HybridRetrievalError as exc:
+            raise RetrievalDispatcherError(
+                f"Hybrid stage failed during hybrid_rerank: {exc}"
+            ) from exc
+        except Exception as exc:
+            raise RetrievalDispatcherError(
+                f"Unexpected hybrid stage failure during hybrid_rerank: {exc}"
+            ) from exc
+
+        if not candidates:
+            return []
+
+        try:
+            return list(
+                self.reranker.rerank(
+                    normalized_question,
+                    candidates,
+                    top_k=resolved_top_k,
+                )
+            )
+        except (RerankingError, RerankerConfigurationError) as exc:
+            raise RetrievalDispatcherError(
+                f"Reranking stage failed during hybrid_rerank: {exc}"
+            ) from exc
+        except Exception as exc:
+            raise RetrievalDispatcherError(
+                f"Unexpected reranking failure during hybrid_rerank: {exc}"
+            ) from exc
 
     def _run_bm25(
         self,
         question: str,
         *,
         db_session: Session,
+        user_id: uuid.UUID,
         top_k: int,
         doc_id: str | None,
+        query_filter: Any | None = None,
     ) -> list[RetrievedPassage]:
         try:
+            bm25_kwargs: dict[str, Any] = {
+                "user_id": user_id,
+                "top_k": top_k,
+                "doc_id": doc_id,
+            }
+            if query_filter is not None:
+                bm25_kwargs["query_filter"] = query_filter
             results = self.bm25_retriever.retrieve(
                 question,
                 db_session=db_session,
-                top_k=top_k,
-                doc_id=doc_id,
+                **bm25_kwargs,
             )
             return list(results)
+        except MissingTenantContextError:
+            raise
         except BM25RetrievalError as exc:
             raise RetrievalDispatcherError(
                 f"BM25 retrieval failed in dispatcher: {exc}"
@@ -220,17 +373,27 @@ class RetrievalDispatcher:
         question: str,
         *,
         db_session: Session,
+        user_id: uuid.UUID,
         top_k: int,
         doc_id: str | None,
+        query_filter: Any | None = None,
     ) -> list[RetrievedPassage]:
         try:
+            dense_kwargs: dict[str, Any] = {
+                "user_id": user_id,
+                "top_k": top_k,
+                "doc_id": doc_id,
+            }
+            if query_filter is not None:
+                dense_kwargs["query_filter"] = query_filter
             results = self.dense_retriever.retrieve(
                 question,
                 db_session=db_session,
-                top_k=top_k,
-                doc_id=doc_id,
+                **dense_kwargs,
             )
             return list(results)
+        except MissingTenantContextError:
+            raise
         except DenseRetrievalError as exc:
             raise RetrievalDispatcherError(
                 f"Dense retrieval failed in dispatcher: {exc}"
@@ -245,19 +408,29 @@ class RetrievalDispatcher:
         question: str,
         *,
         db_session: Session,
+        user_id: uuid.UUID,
         top_k: int,
         candidate_k: int,
         doc_id: str | None,
+        query_filter: Any | None = None,
     ) -> list[RetrievedPassage]:
         try:
+            hybrid_kwargs: dict[str, Any] = {
+                "user_id": user_id,
+                "top_k": top_k,
+                "candidate_k": candidate_k,
+                "doc_id": doc_id,
+            }
+            if query_filter is not None:
+                hybrid_kwargs["query_filter"] = query_filter
             results = self.hybrid_retriever.retrieve(
                 question,
                 db_session=db_session,
-                top_k=top_k,
-                candidate_k=candidate_k,
-                doc_id=doc_id,
+                **hybrid_kwargs,
             )
             return list(results)
+        except MissingTenantContextError:
+            raise
         except HybridRetrievalError as exc:
             raise RetrievalDispatcherError(
                 f"Hybrid retrieval failed in dispatcher: {exc}"
@@ -272,19 +445,29 @@ class RetrievalDispatcher:
         question: str,
         *,
         db_session: Session,
+        user_id: uuid.UUID,
         top_k: int,
         candidate_k: int,
         doc_id: str | None,
+        query_filter: Any | None = None,
     ) -> list[RetrievedPassage]:
         effective_candidate_k = max(candidate_k, top_k)
         try:
+            hybrid_kwargs: dict[str, Any] = {
+                "user_id": user_id,
+                "top_k": effective_candidate_k,
+                "candidate_k": effective_candidate_k,
+                "doc_id": doc_id,
+            }
+            if query_filter is not None:
+                hybrid_kwargs["query_filter"] = query_filter
             candidates = self.hybrid_retriever.retrieve(
                 question,
                 db_session=db_session,
-                top_k=effective_candidate_k,
-                candidate_k=effective_candidate_k,
-                doc_id=doc_id,
+                **hybrid_kwargs,
             )
+        except MissingTenantContextError:
+            raise
         except HybridRetrievalError as exc:
             raise RetrievalDispatcherError(
                 f"Hybrid stage failed during hybrid_rerank: {exc}"

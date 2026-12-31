@@ -1,5 +1,7 @@
-import { Menu } from "lucide-react";
+import { LogOut, Menu } from "lucide-react";
 import { Badge } from "@/components/ui/Badge";
+import { Button } from "@/components/ui/Button";
+import { useOptionalAuth } from "@/hooks/useAuth";
 import {
   useBackendHealth,
   type BackendHealthStatus,
@@ -23,6 +25,7 @@ const HEALTH_BADGE_CONFIG: Record<
 
 export function Header({ title, subtitle, onOpenMobileMenu }: HeaderProps) {
   const { status, refresh } = useBackendHealth();
+  const auth = useOptionalAuth();
   const badge = HEALTH_BADGE_CONFIG[status];
 
   return (
@@ -49,7 +52,7 @@ export function Header({ title, subtitle, onOpenMobileMenu }: HeaderProps) {
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2 sm:gap-3">
         <button
           type="button"
           onClick={() => void refresh()}
@@ -62,6 +65,25 @@ export function Header({ title, subtitle, onOpenMobileMenu }: HeaderProps) {
             <span className="font-mono text-[11px]">{badge.label}</span>
           </Badge>
         </button>
+
+        {auth?.isAuthenticated && auth.user && (
+          <div className="flex items-center gap-2 border-l border-slate-200 pl-2 sm:pl-3">
+            <span
+              title={auth.user.email}
+              className="hidden max-w-[180px] truncate text-xs font-medium text-slate-700 md:inline"
+            >
+              {auth.user.email}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={auth.logout}
+              leftIcon={<LogOut className="h-3.5 w-3.5" aria-hidden="true" />}
+            >
+              Sign out
+            </Button>
+          </div>
+        )}
       </div>
     </header>
   );

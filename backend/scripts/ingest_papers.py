@@ -114,6 +114,7 @@ def main(argv: list[str] | None = None) -> int:
                     title=title,
                     chunk_size=args.chunk_size,
                     chunk_overlap=args.chunk_overlap,
+                    is_shared=True,
                 )
                 print(
                     f"    OK | pages={result.pages_extracted} "

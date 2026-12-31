@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import secrets
 import sys
 import tempfile
 import unittest
@@ -29,7 +31,9 @@ from app.api.dependencies import (  # noqa: E402
     get_query_rewriter,
     get_retrieval_dispatcher,
 )
+from app.auth import create_access_token, hash_password  # noqa: E402
 from app.citations.verifier import CitationVerifier  # noqa: E402
+from app.config import Settings, get_settings  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.db.models import (  # noqa: E402
     Citation,
@@ -37,6 +41,7 @@ from app.db.models import (  # noqa: E402
     Document,
     DocumentChunk,
     Message,
+    User,
 )
 from app.db.session import create_db_engine, get_db  # noqa: E402
 from app.llm.base import BaseLLM, LLMConfigurationError, LLMError  # noqa: E402
@@ -62,6 +67,7 @@ class _FakeDispatcher:
         method: str,
         question: str,
         db_session: Any,
+        user_id: Any = None,
         top_k: int = 5,
         candidate_k: int = 20,
         doc_id: str | None = None,
@@ -70,6 +76,7 @@ class _FakeDispatcher:
             {
                 "method": method,
                 "question": question,
+                "user_id": user_id,
                 "top_k": top_k,
                 "candidate_k": candidate_k,
                 "doc_id": doc_id,
@@ -159,6 +166,7 @@ class _FakeLLM(BaseLLM):
 def _seed_chunks(session: Session) -> dict[str, RetrievedPassage]:
     doc_attn = Document(
         user_id=None,
+        is_shared=True,
         doc_id="attention_is_all_you_need",
         title="Attention Is All You Need",
         filename="attention.pdf",
@@ -168,6 +176,7 @@ def _seed_chunks(session: Session) -> dict[str, RetrievedPassage]:
     )
     doc_lora = Document(
         user_id=None,
+        is_shared=True,
         doc_id="lora",
         title="LoRA: Low-Rank Adaptation of Large Language Models",
         filename="lora.pdf",
@@ -259,8 +268,36 @@ class TestConversationAgentAPI(unittest.TestCase):
             expire_on_commit=False,
             class_=Session,
         )
+        self.settings = Settings(
+            _env_file=None,
+            app_env="test",
+            jwt_secret_key=secrets.token_urlsafe(48),
+        )
         with self.SessionFactory() as db:
             self.passages = _seed_chunks(db)
+            self.user_a = User(
+                email="agent-alice@retrieveiq.local",
+                password_hash=hash_password("AlicePass123!"),
+                is_active=True,
+                role="user",
+                token_version=0,
+            )
+            self.user_b = User(
+                email="agent-bob@retrieveiq.local",
+                password_hash=hash_password("BobPass123!"),
+                is_active=True,
+                role="user",
+                token_version=0,
+            )
+            db.add_all([self.user_a, self.user_b])
+            db.commit()
+            db.refresh(self.user_a)
+            db.refresh(self.user_b)
+
+        token_a, _ = create_access_token(user_id=self.user_a.id, token_version=0, settings=self.settings)
+        token_b, _ = create_access_token(user_id=self.user_b.id, token_version=0, settings=self.settings)
+        self.headers_a = {"Authorization": f"Bearer {token_a}"}
+        self.headers_b = {"Authorization": f"Bearer {token_b}"}
 
     def tearDown(self) -> None:
         self.engine.dispose()
@@ -274,6 +311,7 @@ class TestConversationAgentAPI(unittest.TestCase):
         rewriter: Any | None = None,
         llm: Any,
         verifier: CitationVerifier | None = None,
+        auth_headers: dict[str, str] | None = None,
     ) -> TestClient:
         app = create_app()
 
@@ -288,6 +326,7 @@ class TestConversationAgentAPI(unittest.TestCase):
                 db.close()
 
         app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[get_settings] = lambda: self.settings
         app.dependency_overrides[get_retrieval_dispatcher] = lambda: dispatcher
         app.dependency_overrides[get_evidence_grader] = lambda: grader or _FakeGrader()
         app.dependency_overrides[get_query_rewriter] = lambda: rewriter or _FakeRewriter()
@@ -295,7 +334,7 @@ class TestConversationAgentAPI(unittest.TestCase):
         app.dependency_overrides[get_citation_verifier] = (
             lambda: verifier or CitationVerifier()
         )
-        return TestClient(app)
+        return TestClient(app, headers=self.headers_a if auth_headers is None else auth_headers)
 
     def test_successful_agent_turn_persists_messages_and_numbered_citations(self) -> None:
         dispatcher = _FakeDispatcher(
@@ -315,6 +354,7 @@ class TestConversationAgentAPI(unittest.TestCase):
         data = resp.json()
 
         self.assertEqual(data["conversation_id"], convo_id)
+        self.assertEqual(dispatcher.calls[0]["user_id"], self.user_a.id)
         self.assertEqual(data["user_message"]["role"], "user")
         self.assertEqual(data["user_message"]["content"], "What is LoRA?")
         self.assertEqual(data["assistant_message"]["role"], "assistant")
@@ -577,6 +617,7 @@ class TestConversationAgentAPI(unittest.TestCase):
                 raise
 
         app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[get_settings] = lambda: self.settings
         app.dependency_overrides[get_retrieval_dispatcher] = lambda: _FakeDispatcher(
             {"What is attention?": [self.passages["attn"]]}
         )
@@ -584,7 +625,7 @@ class TestConversationAgentAPI(unittest.TestCase):
         app.dependency_overrides[get_query_rewriter] = lambda: _FakeRewriter()
         app.dependency_overrides[get_llm] = lambda: _FakeLLM("Uses 8 attention heads [1].")
         app.dependency_overrides[get_citation_verifier] = lambda: CitationVerifier()
-        client = TestClient(app)
+        client = TestClient(app, headers=self.headers_a)
 
         try:
             convo_id = client.post("/conversations").json()["id"]
@@ -737,12 +778,13 @@ class TestConversationAgentAPI(unittest.TestCase):
                 raise
 
         app.dependency_overrides[get_db] = _override_db
+        app.dependency_overrides[get_settings] = lambda: self.settings
         app.dependency_overrides[get_retrieval_dispatcher] = lambda: _FakeDispatcher({})
         app.dependency_overrides[get_evidence_grader] = lambda: _FakeGrader()
         app.dependency_overrides[get_query_rewriter] = lambda: _FakeRewriter()
         app.dependency_overrides[get_llm] = lambda: _FakeLLM()
         app.dependency_overrides[get_citation_verifier] = lambda: CitationVerifier()
-        client = TestClient(app)
+        client = TestClient(app, headers=self.headers_a)
 
         try:
             convo_id = client.post("/conversations").json()["id"]
@@ -883,6 +925,102 @@ class TestConversationAgentAPI(unittest.TestCase):
         self.assertEqual([m["role"] for m in hist_1["items"]], ["user", "assistant"])
         hist_2 = client.get(f"/conversations/{cid_2}/messages").json()
         self.assertEqual([m["role"] for m in hist_2["items"]], ["user", "assistant"])
+
+    def test_cross_user_message_retry_and_replay_rejected_without_agent_execution(self) -> None:
+        dispatcher = _FakeDispatcher({"What is LoRA?": [self.passages["lora_intro"]]})
+        llm = _FakeLLM(answer="LoRA freezes pre-trained weights [1].")
+        alice_client = self._make_client(dispatcher=dispatcher, llm=llm, auth_headers=self.headers_a)
+        bob_client = self._make_client(dispatcher=dispatcher, llm=llm, auth_headers=self.headers_b)
+        anon_client = self._make_client(dispatcher=dispatcher, llm=llm, auth_headers={})
+
+        alice_cid = alice_client.post("/conversations", json={"title": "Alice Private Thread"}).json()["id"]
+        # Seed an incomplete user message with client_message_id in Alice's conversation.
+        with self.SessionFactory() as db:
+            alice_msg = Message(
+                conversation_id=uuid.UUID(alice_cid),
+                role="user",
+                content="Alice incomplete question",
+                client_message_id="alice-idemp-1",
+            )
+            db.add(alice_msg)
+            db.commit()
+            db.refresh(alice_msg)
+            alice_msg_id = str(alice_msg.id)
+
+        # Unauthenticated POST -> 401 before agent/retrieval/LLM.
+        self.assertEqual(
+            anon_client.post(
+                f"/conversations/{alice_cid}/messages",
+                json={"role": "user", "content": "Unauth attempt"},
+            ).status_code,
+            401,
+        )
+        # Bob cannot submit new message, replay client_message_id, or retry retry_message_id in Alice's thread.
+        for payload in (
+            {"role": "user", "content": "Bob hijack"},
+            {"role": "user", "content": "Alice incomplete question", "client_message_id": "alice-idemp-1"},
+            {"role": "user", "content": "Alice incomplete question", "retry_message_id": alice_msg_id},
+        ):
+            self.assertEqual(
+                bob_client.post(f"/conversations/{alice_cid}/messages", json=payload).status_code,
+                404,
+            )
+
+        self.assertEqual(dispatcher.calls, [])
+        self.assertEqual(llm.calls, [])
+        self.assertEqual(alice_client.get(f"/conversations/{alice_cid}/messages").json()["total"], 1)
+
+    def test_create_message_sanitizes_database_errors_and_preserves_agent_errors(self) -> None:
+        dispatcher = _FakeDispatcher({"What is LoRA?": [self.passages["lora_intro"]]})
+        llm = _FakeLLM(answer="LoRA freezes pre-trained weights [1].")
+        client = self._make_client(dispatcher=dispatcher, llm=llm, auth_headers=self.headers_a)
+        cid = client.post("/conversations", json={"title": "Sanitized 503"}).json()["id"]
+
+        orig_execute = Session.execute
+
+        def _failing_execute(self_sess, statement, *args, **kwargs):
+            if "ORDER BY messages.created_at DESC" in str(statement):
+                raise OperationalError(
+                    "SELECT * FROM messages WHERE password_hash='leak'",
+                    {},
+                    Exception("raw-postgres-internal-detail"),
+                )
+            return orig_execute(self_sess, statement, *args, **kwargs)
+
+        api_logger = logging.getLogger("app.api.conversations")
+        prev_api_disabled = api_logger.disabled
+        svc_logger = logging.getLogger("app.services.conversations")
+        prev_svc_disabled = svc_logger.disabled
+        api_logger.disabled = False
+        svc_logger.disabled = False
+        try:
+            with self.assertLogs("app.api.conversations", level="ERROR") as api_logs:
+                with patch.object(Session, "execute", autospec=True, side_effect=_failing_execute):
+                    db_err_resp = client.post(
+                        f"/conversations/{cid}/messages",
+                        json={"role": "user", "content": "What is LoRA?"},
+                    )
+        finally:
+            api_logger.disabled = prev_api_disabled
+            svc_logger.disabled = prev_svc_disabled
+        self.assertEqual(db_err_resp.status_code, 503)
+        self.assertEqual(
+            db_err_resp.json()["detail"],
+            "Conversation database service is unavailable.",
+        )
+        self.assertNotIn("raw-postgres-internal-detail", db_err_resp.text)
+        self.assertNotIn("password_hash", db_err_resp.text)
+        self.assertTrue(any("Database failure" in line for line in api_logs.output))
+
+        # Agent-specific 503 errors keep their clear non-DB messages
+        temp_llm = _FakeLLM(error=LLMError("503 service unavailable"))
+        temp_client = self._make_client(dispatcher=dispatcher, llm=temp_llm, auth_headers=self.headers_a)
+        temp_resp = temp_client.post(
+            f"/conversations/{cid}/messages",
+            json={"role": "user", "content": "What is LoRA?"},
+        )
+        self.assertEqual(temp_resp.status_code, 503)
+        self.assertIn("temporarily busy", temp_resp.json()["detail"])
 
 
 if __name__ == "__main__":

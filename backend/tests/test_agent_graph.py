@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -38,8 +39,12 @@ def _passage(cid: str, doc_id: str = "dpr", page: int = 3, score: float = 2.0) -
 
 
 class TestAgentStateAndGraph(unittest.TestCase):
+    def setUp(self) -> None:
+        self.user_id = uuid.uuid4()
+
     def test_create_initial_state_defaults_and_validation(self) -> None:
-        state = create_initial_state("  What is LoRA?  ", doc_id=" lora ")
+        state = create_initial_state("  What is LoRA?  ", user_id=self.user_id, doc_id=" lora ")
+        self.assertEqual(state["user_id"], str(self.user_id))
         self.assertEqual(state["original_question"], "What is LoRA?")
         self.assertEqual(state["current_query"], "What is LoRA?")
         self.assertEqual(state["doc_id"], "lora")
@@ -66,27 +71,27 @@ class TestAgentStateAndGraph(unittest.TestCase):
             "app.agent.state.get_settings",
             return_value=SimpleNamespace(retrieval_max_top_k=4),
         ):
-            capped = create_initial_state("What is LoRA?")
+            capped = create_initial_state("What is LoRA?", user_id=self.user_id)
             self.assertEqual(capped["top_k"], 4)
             with self.assertRaises(ValueError):
-                create_initial_state("What is LoRA?", top_k=5)
+                create_initial_state("What is LoRA?", user_id=self.user_id, top_k=5)
 
         for bad_q in ("", "   ", None):
             with self.assertRaises(ValueError):
-                create_initial_state(bad_q)  # type: ignore[arg-type]
+                create_initial_state(bad_q, user_id=self.user_id)  # type: ignore[arg-type]
 
         for bad_int in (0, -1, True, "5"):
             with self.assertRaises(ValueError):
-                create_initial_state("q", top_k=bad_int)  # type: ignore[arg-type]
+                create_initial_state("q", user_id=self.user_id, top_k=bad_int)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
-                create_initial_state("q", candidate_k=bad_int)  # type: ignore[arg-type]
+                create_initial_state("q", user_id=self.user_id, candidate_k=bad_int)  # type: ignore[arg-type]
 
         with self.assertRaises(ValueError):
-            create_initial_state("q", max_retries=-1)
+            create_initial_state("q", user_id=self.user_id, max_retries=-1)
         with self.assertRaises(ValueError):
-            create_initial_state("q", max_retries=True)  # type: ignore[arg-type]
+            create_initial_state("q", user_id=self.user_id, max_retries=True)  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
-            create_initial_state("q", doc_id="  ")
+            create_initial_state("q", user_id=self.user_id, doc_id="  ")
 
     def test_graph_happy_path_keeps_passage_fields_distinct(self) -> None:
         trace: list[str] = []
@@ -136,7 +141,7 @@ class TestAgentStateAndGraph(unittest.TestCase):
             verify_node=fake_verify,
         )
 
-        final_state = graph.invoke(create_initial_state("What is LoRA?"))
+        final_state = graph.invoke(create_initial_state("What is LoRA?", user_id=self.user_id))
         self.assertEqual(trace, ["retrieve", "grade_evidence", "generate", "verify_citations"])
         self.assertEqual(len(final_state["current_passages"]), 2)
         self.assertEqual(set(final_state["retrieved_chunk_pool"].keys()), {"c_good", "c_noise"})
@@ -189,7 +194,7 @@ class TestAgentStateAndGraph(unittest.TestCase):
             verify_node=lambda s: {"final_answer": s.get("raw_answer", "")},
         )
 
-        final_state = graph.invoke(create_initial_state("What is GPT-4 parameter count?"))
+        final_state = graph.invoke(create_initial_state("What is GPT-4 parameter count?", user_id=self.user_id))
         self.assertFalse(generate_called)
         self.assertTrue(final_state["abstained"])
         self.assertEqual(final_state["final_answer"], DEFAULT_ABSTENTION_ANSWER)
@@ -252,7 +257,7 @@ class TestAgentStateAndGraph(unittest.TestCase):
             },
         )
 
-        final_state = graph.invoke(create_initial_state("How does DPR work?"))
+        final_state = graph.invoke(create_initial_state("How does DPR work?", user_id=self.user_id))
         self.assertFalse(final_state["abstained"])
         self.assertEqual(final_state["retry_count"], 1)
         self.assertEqual(final_state["final_answer"], "Recovered answer [1].")

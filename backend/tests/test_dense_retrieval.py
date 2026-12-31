@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -43,14 +44,29 @@ class _FakeVectorStore:
         query_vector: np.ndarray,
         top_k: int = 5,
         doc_id: str | None = None,
+        *,
+        user_id: uuid.UUID | str | None = None,
+        query_filter: Any | None = None,
     ) -> list[dict[str, Any]]:
-        self.search_calls.append({"top_k": top_k, "doc_id": doc_id, "dim": len(query_vector)})
+        self.search_calls.append(
+            {"top_k": top_k, "doc_id": doc_id, "user_id": user_id, "dim": len(query_vector)}
+        )
         if self.error is not None:
             raise self.error
         filtered = [
             h for h in self.hits if doc_id is None or h["doc_id"] == doc_id
         ]
         return filtered[:top_k]
+
+    def search_benchmark_unrestricted(
+        self,
+        query_vector: np.ndarray,
+        top_k: int = 5,
+        doc_id: str | None = None,
+        *,
+        trusted_benchmark: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self.search(query_vector, top_k=top_k, doc_id=doc_id, user_id=uuid.uuid4())
 
 
 def _make_sqlite_factory() -> tuple[Any, sessionmaker[Session]]:
@@ -81,6 +97,8 @@ class TestDenseRetriever(unittest.TestCase):
         try:
             with factory() as session:
                 doc = Document(
+                    user_id=None,
+                    is_shared=True,
                     doc_id="attention_is_all_you_need",
                     title="Attention Is All You Need",
                     filename="attention_is_all_you_need.pdf",
@@ -127,7 +145,12 @@ class TestDenseRetriever(unittest.TestCase):
                 )
 
                 retriever = DenseRetriever(embedder=embedder, vector_store=store)  # type: ignore[arg-type]
-                passages = retriever.retrieve("How does scaled dot-product attention work?", session, top_k=2)
+                passages = retriever.retrieve(
+                    "How does scaled dot-product attention work?",
+                    session,
+                    user_id=uuid.uuid4(),
+                    top_k=2,
+                )
 
                 self.assertEqual(embedder.queries, ["How does scaled dot-product attention work?"])
                 self.assertEqual(store.search_calls[0]["top_k"], 2)
@@ -154,7 +177,10 @@ class TestDenseRetriever(unittest.TestCase):
                     embedder=_FakeEmbedder(),  # type: ignore[arg-type]
                     vector_store=_FakeVectorStore(hits=[]),  # type: ignore[arg-type]
                 )
-                self.assertEqual(retriever.retrieve("unmatched question", session), [])
+                self.assertEqual(
+                    retriever.retrieve("unmatched question", session, user_id=uuid.uuid4()),
+                    [],
+                )
         finally:
             eng.dispose()
 
@@ -177,7 +203,10 @@ class TestDenseRetriever(unittest.TestCase):
                     embedder=_FakeEmbedder(),  # type: ignore[arg-type]
                     vector_store=store,  # type: ignore[arg-type]
                 )
-                self.assertEqual(retriever.retrieve("What is BERT?", session), [])
+                self.assertEqual(
+                    retriever.retrieve("What is BERT?", session, user_id=uuid.uuid4()),
+                    [],
+                )
         finally:
             eng.dispose()
 
@@ -193,7 +222,7 @@ class TestDenseRetriever(unittest.TestCase):
                     vector_store=_FakeVectorStore(error=VectorStoreError("qdrant down")),  # type: ignore[arg-type]
                 )
                 with self.assertRaises(DenseRetrievalError):
-                    retriever.retrieve("What is RAG?", session)
+                    retriever.retrieve("What is RAG?", session, user_id=uuid.uuid4())
         finally:
             eng.dispose()
 

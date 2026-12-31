@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -160,6 +161,7 @@ class _SequenceDispatcher:
         question: str,
         db_session: Any,
         *,
+        user_id: Any = None,
         top_k: int = 10,
         candidate_k: int = 40,
         doc_id: str | None = None,
@@ -303,7 +305,8 @@ class TestCoverageAndPrompts(unittest.TestCase):
 
 class TestAgentCoverageWorkflow(unittest.TestCase):
     def test_agent_defaults_and_single_topic_efficiency(self) -> None:
-        state = create_initial_state("What is LoRA?")
+        uid = uuid.uuid4()
+        state = create_initial_state("What is LoRA?", user_id=uid)
         self.assertEqual(state["top_k"], DEFAULT_AGENT_TOP_K)
         self.assertEqual(state["candidate_k"], DEFAULT_AGENT_CANDIDATE_K)
         self.assertEqual(DEFAULT_MAX_ACCUMULATED_EVIDENCE, 24)
@@ -317,7 +320,16 @@ class TestAgentCoverageWorkflow(unittest.TestCase):
         llm = _SpyLLM("LoRA freezes pretrained weights [1].")
 
         graph = create_agent_workflow(dispatcher=dispatcher, grader=grader, rewriter=rewriter, llm=llm)
-        out = graph.invoke(state, config={"configurable": {"db_session": object(), "conversation_id": "single-1"}})
+        out = graph.invoke(
+            state,
+            config={
+                "configurable": {
+                    "db_session": object(),
+                    "conversation_id": "single-1",
+                    "authenticated_user_id": str(uid),
+                }
+            },
+        )
 
         self.assertFalse(out["abstained"])
         self.assertEqual(out["retry_count"], 0)
@@ -349,10 +361,17 @@ class TestAgentCoverageWorkflow(unittest.TestCase):
         rewriter = _SequenceRewriter(["unused"])
         llm = _SpyLLM("Encoder-decoder [1], QKV [2], MultiHead [3], self-attention [4], FFN [5].")
 
+        uid = uuid.uuid4()
         graph = create_agent_workflow(dispatcher=dispatcher, grader=grader, rewriter=rewriter, llm=llm)
         out = graph.invoke(
-            create_initial_state(COMBINED_TRANSFORMER_QUESTION),
-            config={"configurable": {"db_session": object(), "conversation_id": "mp-full"}},
+            create_initial_state(COMBINED_TRANSFORMER_QUESTION, user_id=uid),
+            config={
+                "configurable": {
+                    "db_session": object(),
+                    "conversation_id": "mp-full",
+                    "authenticated_user_id": str(uid),
+                }
+            },
         )
 
         self.assertFalse(out["abstained"])
@@ -389,11 +408,18 @@ class TestAgentCoverageWorkflow(unittest.TestCase):
             "MultiHead [2], subspaces [1], FFN [3], encoder-decoder [4], self-attention [6], QKV [5]."
         )
 
+        uid = uuid.uuid4()
         graph = create_agent_workflow(dispatcher=dispatcher, grader=grader, rewriter=rewriter, llm=llm)
         with self.assertLogs("app.agent.nodes", level="INFO") as logs:
             out = graph.invoke(
-                create_initial_state(COMBINED_TRANSFORMER_QUESTION),
-                config={"configurable": {"db_session": object(), "conversation_id": "mp-recover"}},
+                create_initial_state(COMBINED_TRANSFORMER_QUESTION, user_id=uid),
+                config={
+                    "configurable": {
+                        "db_session": object(),
+                        "conversation_id": "mp-recover",
+                        "authenticated_user_id": str(uid),
+                    }
+                },
             )
 
         self.assertFalse(out["abstained"])
@@ -463,10 +489,17 @@ class TestAgentCoverageWorkflow(unittest.TestCase):
         rewriter = _SequenceRewriter(["Scaled Dot-Product Attention Q K V", "MultiHead Concat FFN"])
         llm = _SpyLLM("Supported parts: MultiHead [1], encoder-decoder [2], self-attention [4], QKV [3]. Feed-forward layers are not covered in the supplied passages.")
 
+        uid = uuid.uuid4()
         graph = create_agent_workflow(dispatcher=dispatcher, grader=grader, rewriter=rewriter, llm=llm)
         out = graph.invoke(
-            create_initial_state(COMBINED_TRANSFORMER_QUESTION, max_retries=2),
-            config={"configurable": {"db_session": object(), "conversation_id": "mp-partial-exh"}},
+            create_initial_state(COMBINED_TRANSFORMER_QUESTION, user_id=uid, max_retries=2),
+            config={
+                "configurable": {
+                    "db_session": object(),
+                    "conversation_id": "mp-partial-exh",
+                    "authenticated_user_id": str(uid),
+                }
+            },
         )
 
         self.assertFalse(out["abstained"])
@@ -484,10 +517,17 @@ class TestAgentCoverageWorkflow(unittest.TestCase):
         rewriter = _SequenceRewriter(["alt 1", "alt 2"])
         llm = _SpyLLM()
 
+        uid = uuid.uuid4()
         graph = create_agent_workflow(dispatcher=dispatcher, grader=grader, rewriter=rewriter, llm=llm)
         out = graph.invoke(
-            create_initial_state(COMBINED_TRANSFORMER_QUESTION, max_retries=2),
-            config={"configurable": {"db_session": object(), "conversation_id": "mp-empty"}},
+            create_initial_state(COMBINED_TRANSFORMER_QUESTION, user_id=uid, max_retries=2),
+            config={
+                "configurable": {
+                    "db_session": object(),
+                    "conversation_id": "mp-empty",
+                    "authenticated_user_id": str(uid),
+                }
+            },
         )
 
         self.assertTrue(out["abstained"])
@@ -520,10 +560,17 @@ class TestAgentCoverageWorkflow(unittest.TestCase):
         rewriter = _SequenceRewriter(["FFN ReLU max 0 xW1 b1"])
         llm = _SpyLLM("FFN [1] and encoder-decoder [2].")
 
+        uid = uuid.uuid4()
         graph = create_agent_workflow(dispatcher=dispatcher, grader=grader, rewriter=rewriter, llm=llm)
         out = graph.invoke(
-            create_initial_state("1. Encoder and decoder architecture.\n2. The role of feed-forward layers."),
-            config={"configurable": {"db_session": object(), "conversation_id": "cap-24"}},
+            create_initial_state("1. Encoder and decoder architecture.\n2. The role of feed-forward layers.", user_id=uid),
+            config={
+                "configurable": {
+                    "db_session": object(),
+                    "conversation_id": "cap-24",
+                    "authenticated_user_id": str(uid),
+                }
+            },
         )
 
         self.assertFalse(out["abstained"])
@@ -754,10 +801,17 @@ class TestAgentCoverageWorkflow(unittest.TestCase):
             "FFN equation [1], arch [2], QKV [4], SDPA [3], MHA [5], self-attention [8]."
         )
 
+        uid = uuid.uuid4()
         graph = create_agent_workflow(dispatcher=dispatcher, grader=grader, rewriter=rewriter, llm=llm)
         out = graph.invoke(
-            create_initial_state(full_question),
-            config={"configurable": {"db_session": object(), "conversation_id": "ffn-retry-fix"}},
+            create_initial_state(full_question, user_id=uid),
+            config={
+                "configurable": {
+                    "db_session": object(),
+                    "conversation_id": "ffn-retry-fix",
+                    "authenticated_user_id": str(uid),
+                }
+            },
         )
 
         self.assertFalse(out["abstained"])

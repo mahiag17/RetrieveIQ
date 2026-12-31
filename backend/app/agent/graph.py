@@ -154,7 +154,7 @@ def create_agent_workflow(
     db_session: Any | None = None,
     timer: Callable[[], float] | None = None,
 ) -> Any:
-    """Build a ready-to-invoke LangGraph research agent using Stage 2 & Stage 3 components."""
+    """Build a ready-to-invoke tenant-scoped LangGraph research agent."""
     from app.agent.grader import GeminiEvidenceGrader
     from app.agent.nodes import (
         make_generate_node,
@@ -175,6 +175,58 @@ def create_agent_workflow(
     return build_agent_graph(
         retrieve_node=make_retrieve_node(
             dispatcher, db_session=db_session, timer=timer
+        ),
+        grade_node=make_grade_node(resolved_grader, timer=timer),
+        rewrite_node=make_rewrite_node(resolved_rewriter, timer=timer),
+        generate_node=make_generate_node(resolved_llm, timer=timer),
+        verify_node=verify_node
+        or make_verify_citations_node(resolved_verifier, timer=timer),
+        abstain_node=default_abstain_node,
+    )
+
+
+def create_benchmark_agent_workflow(
+    dispatcher: Any,
+    *,
+    grader: Any | None = None,
+    rewriter: Any | None = None,
+    llm: Any | None = None,
+    verifier: Any | None = None,
+    verify_node: NodeCallable | None = None,
+    db_session: Any | None = None,
+    timer: Callable[[], float] | None = None,
+    trusted_benchmark: bool = True,
+) -> Any:
+    """Build a LangGraph workflow explicitly for trusted CLI benchmark evaluation."""
+    from app.agent.grader import GeminiEvidenceGrader
+    from app.agent.nodes import (
+        make_benchmark_retrieve_node,
+        make_generate_node,
+        make_grade_node,
+        make_rewrite_node,
+        make_verify_citations_node,
+    )
+    from app.agent.rewriter import GeminiQueryRewriter
+    from app.citations.verifier import CitationVerifier
+    from app.llm.gemini import GeminiLLM
+    from app.retrieval.tenant import MissingTenantContextError
+
+    if trusted_benchmark is not True:
+        raise MissingTenantContextError(
+            "create_benchmark_agent_workflow requires trusted_benchmark=True."
+        )
+
+    resolved_llm = llm if llm is not None else GeminiLLM()
+    resolved_grader = grader if grader is not None else GeminiEvidenceGrader()
+    resolved_rewriter = rewriter if rewriter is not None else GeminiQueryRewriter()
+    resolved_verifier = verifier if verifier is not None else CitationVerifier()
+
+    return build_agent_graph(
+        retrieve_node=make_benchmark_retrieve_node(
+            dispatcher,
+            db_session=db_session,
+            timer=timer,
+            trusted_benchmark=True,
         ),
         grade_node=make_grade_node(resolved_grader, timer=timer),
         rewrite_node=make_rewrite_node(resolved_rewriter, timer=timer),

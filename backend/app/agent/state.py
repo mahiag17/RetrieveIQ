@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any, Literal, TypedDict
 
 from app.config import get_settings
 from app.retrieval.dense import RetrievedPassage
 from app.retrieval.dispatcher import RetrievalMethod
+from app.retrieval.tenant import MissingTenantContextError, parse_tenant_user_id
 
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_AGENT_METHOD = RetrievalMethod.HYBRID_RERANK.value
@@ -32,6 +34,7 @@ def _validate_non_negative_int(value: Any, name: str) -> int:
 class AgentState(TypedDict, total=False):
     """State passed between RetrieveIQ LangGraph workflow nodes."""
 
+    user_id: str
     original_question: str
     current_query: str
     doc_id: str | None
@@ -60,7 +63,7 @@ class AgentState(TypedDict, total=False):
     node_latencies_ms: dict[str, list[float]]
 
 
-def create_initial_state(
+def _build_base_state(
     question: str,
     *,
     doc_id: str | None = None,
@@ -69,7 +72,6 @@ def create_initial_state(
     candidate_k: int = DEFAULT_AGENT_CANDIDATE_K,
     max_retries: int = DEFAULT_MAX_RETRIES,
 ) -> AgentState:
-    """Validate inputs and construct initial ``AgentState`` for graph execution."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("question must be a non-empty string.")
     normalized_question = question.strip()
@@ -123,3 +125,52 @@ def create_initial_state(
         "abstained": False,
         "node_latencies_ms": {},
     }
+
+
+def create_initial_state(
+    question: str,
+    *,
+    user_id: uuid.UUID | str | None = None,
+    doc_id: str | None = None,
+    retrieval_method: RetrievalMethod | str = DEFAULT_AGENT_METHOD,
+    top_k: int | None = None,
+    candidate_k: int = DEFAULT_AGENT_CANDIDATE_K,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+) -> AgentState:
+    """Validate inputs and construct tenant-scoped initial ``AgentState``."""
+    resolved_uid = parse_tenant_user_id(user_id)
+    state = _build_base_state(
+        question,
+        doc_id=doc_id,
+        retrieval_method=retrieval_method,
+        top_k=top_k,
+        candidate_k=candidate_k,
+        max_retries=max_retries,
+    )
+    state["user_id"] = str(resolved_uid)
+    return state
+
+
+def create_benchmark_initial_state(
+    question: str,
+    *,
+    doc_id: str | None = None,
+    retrieval_method: RetrievalMethod | str = DEFAULT_AGENT_METHOD,
+    top_k: int | None = None,
+    candidate_k: int = DEFAULT_AGENT_CANDIDATE_K,
+    max_retries: int = DEFAULT_MAX_RETRIES,
+    trusted_benchmark: bool = True,
+) -> AgentState:
+    """Construct initial ``AgentState`` explicitly for trusted benchmark CLI evaluation."""
+    if trusted_benchmark is not True:
+        raise MissingTenantContextError(
+            "create_benchmark_initial_state requires trusted_benchmark=True."
+        )
+    return _build_base_state(
+        question,
+        doc_id=doc_id,
+        retrieval_method=retrieval_method,
+        top_k=top_k,
+        candidate_k=candidate_k,
+        max_retries=max_retries,
+    )

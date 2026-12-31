@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import sys
 import tempfile
 import unittest
@@ -24,9 +25,10 @@ from app.api.dependencies import (  # noqa: E402
     get_embedder,
     get_vector_store,
 )
+from app.auth import create_access_token, hash_password  # noqa: E402
 from app.config import Settings, get_settings  # noqa: E402
 from app.db.base import Base  # noqa: E402
-from app.db.models import Document, DocumentChunk  # noqa: E402
+from app.db.models import Document, DocumentChunk, User  # noqa: E402
 from app.db.session import create_db_engine, get_db  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.retrieval.vector_store import VectorStoreError  # noqa: E402
@@ -128,10 +130,31 @@ class TestDocumentsAPI(unittest.TestCase):
             expire_on_commit=False,
             class_=Session,
         )
+        self.jwt_secret = secrets.token_urlsafe(48)
         self.settings = Settings(
+            _env_file=None,
+            app_env="test",
+            jwt_secret_key=self.jwt_secret,
             upload_dir=str(self.upload_dir),
             max_upload_size_bytes=512 * 1024,
         )
+        with self.SessionFactory() as db:
+            self.user = User(
+                email="docs-owner@retrieveiq.local",
+                password_hash=hash_password("StrongPass123!"),
+                is_active=True,
+                role="user",
+                token_version=0,
+            )
+            db.add(self.user)
+            db.commit()
+            db.refresh(self.user)
+        token, _ = create_access_token(
+            user_id=self.user.id,
+            token_version=self.user.token_version,
+            settings=self.settings,
+        )
+        self.auth_headers = {"Authorization": f"Bearer {token}"}
 
     def tearDown(self) -> None:
         self.engine.dispose()
@@ -176,76 +199,94 @@ class TestDocumentsAPI(unittest.TestCase):
             ]
         )
 
-        # Defer background worker capture or let TestClient run it end-to-end:
-        # First verify immediate 202 payload returns pending status & actual page_count=2.
+        # Verify immediate 202 payload returns pending status, unique doc_id, and actual page_count=2.
         resp = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("Attention Paper.pdf", pdf_bytes, "application/pdf")},
             data={"title": "Attention Test Paper"},
         )
         self.assertEqual(resp.status_code, 202)
         up = resp.json()
-        self.assertEqual(up["doc_id"], "attention_paper")
+        doc_id = up["doc_id"]
+        self.assertTrue(doc_id.startswith("attention_paper_"))
         self.assertEqual(up["title"], "Attention Test Paper")
         self.assertEqual(up["filename"], "Attention Paper.pdf")
         self.assertEqual(up["page_count"], 2)
         self.assertEqual(up["status"], "pending")
+        self.assertFalse(up["is_shared"])
 
         # BackgroundTasks runs before TestClient returns; verify persisted completed state.
-        status_resp = client.get("/documents/attention_paper/status")
+        status_resp = client.get(f"/documents/{doc_id}/status", headers=self.auth_headers)
         self.assertEqual(status_resp.status_code, 200)
         st = status_resp.json()
         self.assertEqual(st["status"], "completed")
+        self.assertFalse(st["is_shared"])
         self.assertEqual(st["page_count"], 2)
         self.assertGreaterEqual(st["chunk_count"], 2)
         self.assertIsNone(st["error_message"])
 
-        detail_resp = client.get("/documents/attention_paper")
+        detail_resp = client.get(f"/documents/{doc_id}", headers=self.auth_headers)
         self.assertEqual(detail_resp.status_code, 200)
         detail = detail_resp.json()
-        self.assertEqual(detail["doc_id"], "attention_paper")
+        self.assertEqual(detail["doc_id"], doc_id)
+        self.assertFalse(detail["is_shared"])
+        self.assertNotIn("file_path", detail)
         self.assertEqual(detail["chunk_count"], st["chunk_count"])
-        self.assertTrue((self.upload_dir / "attention_paper.pdf").is_file())
-        self.assertEqual(len(store.stored_by_doc["attention_paper"]), st["chunk_count"])
+        expected_pdf_path = self.upload_dir / str(self.user.id) / f"{doc_id}.pdf"
+        self.assertTrue(expected_pdf_path.is_file())
+        self.assertEqual(len(store.stored_by_doc[doc_id]), st["chunk_count"])
 
         # Listing with pagination and status filter
-        list_resp = client.get("/documents", params={"limit": 10, "offset": 0, "status": "completed"})
+        list_resp = client.get(
+            "/documents",
+            headers=self.auth_headers,
+            params={"limit": 10, "offset": 0, "status": "completed"},
+        )
         self.assertEqual(list_resp.status_code, 200)
         listed = list_resp.json()
         self.assertEqual(listed["total"], 1)
-        self.assertEqual(listed["items"][0]["doc_id"], "attention_paper")
+        self.assertEqual(listed["items"][0]["doc_id"], doc_id)
+        self.assertFalse(listed["items"][0]["is_shared"])
         self.assertEqual(listed["items"][0]["chunk_count"], st["chunk_count"])
 
-        # Duplicate doc_id rejected with 409 Conflict
-        dup_resp = client.post(
+        # Uploading same filename again generates a distinct doc_id without overwriting.
+        second_resp = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("Attention Paper.pdf", pdf_bytes, "application/pdf")},
         )
-        self.assertEqual(dup_resp.status_code, 409)
+        self.assertEqual(second_resp.status_code, 202)
+        second_doc_id = second_resp.json()["doc_id"]
+        self.assertNotEqual(second_doc_id, doc_id)
+        self.assertEqual(
+            client.delete(f"/documents/{second_doc_id}", headers=self.auth_headers).status_code,
+            200,
+        )
 
         # Delete removes Qdrant vectors, DB row/chunks, and uploaded PDF
-        del_resp = client.delete("/documents/attention_paper")
+        del_resp = client.delete(f"/documents/{doc_id}", headers=self.auth_headers)
         self.assertEqual(del_resp.status_code, 200)
         deleted = del_resp.json()
         self.assertTrue(deleted["deleted"])
         self.assertEqual(deleted["chunks_deleted"], st["chunk_count"])
         self.assertTrue(deleted["vectors_deleted"])
         self.assertTrue(deleted["file_deleted"])
-        self.assertFalse((self.upload_dir / "attention_paper.pdf").exists())
-        self.assertNotIn("attention_paper", store.stored_by_doc)
+        self.assertFalse(expected_pdf_path.exists())
+        self.assertNotIn(doc_id, store.stored_by_doc)
 
         with self.SessionFactory() as db:
             self.assertIsNone(
-                db.execute(select(Document).where(Document.doc_id == "attention_paper")).scalar_one_or_none()
+                db.execute(select(Document).where(Document.doc_id == doc_id)).scalar_one_or_none()
             )
             self.assertEqual(
-                db.execute(select(DocumentChunk).where(DocumentChunk.doc_id == "attention_paper")).all(),
+                db.execute(select(DocumentChunk).where(DocumentChunk.doc_id == doc_id)).all(),
                 [],
             )
 
-        self.assertEqual(client.get("/documents/attention_paper").status_code, 404)
-        self.assertEqual(client.get("/documents/attention_paper/status").status_code, 404)
-        self.assertEqual(client.delete("/documents/attention_paper").status_code, 404)
+        self.assertEqual(client.get(f"/documents/{doc_id}", headers=self.auth_headers).status_code, 404)
+        self.assertEqual(client.get(f"/documents/{doc_id}/status", headers=self.auth_headers).status_code, 404)
+        self.assertEqual(client.delete(f"/documents/{doc_id}", headers=self.auth_headers).status_code, 404)
 
     def test_upload_queues_background_task_without_running_synchronously(self) -> None:
         client, _store = self._make_client()
@@ -254,18 +295,24 @@ class TestDocumentsAPI(unittest.TestCase):
         with patch("app.api.documents.run_document_ingestion_task") as mock_task:
             resp = client.post(
                 "/documents",
+                headers=self.auth_headers,
                 files={"file": ("paper.pdf", pdf_bytes, "application/pdf")},
                 data={"doc_id": "queued_paper"},
             )
             self.assertEqual(resp.status_code, 202)
-            self.assertEqual(resp.json()["status"], "pending")
+            up = resp.json()
+            self.assertTrue(up["doc_id"].startswith("queued_paper_"))
+            self.assertEqual(up["status"], "pending")
             mock_task.assert_called_once()
-            status_resp = client.get("/documents/queued_paper/status")
+            status_resp = client.get(f"/documents/{up['doc_id']}/status", headers=self.auth_headers)
             self.assertEqual(status_resp.status_code, 200)
             self.assertEqual(status_resp.json()["status"], "pending")
 
     def test_upload_validation_rejects_invalid_empty_encrypted_corrupt_and_oversized_pdfs(self) -> None:
         small_settings = Settings(
+            _env_file=None,
+            app_env="test",
+            jwt_secret_key=self.jwt_secret,
             upload_dir=str(self.upload_dir),
             max_upload_size_bytes=4096,
         )
@@ -274,6 +321,7 @@ class TestDocumentsAPI(unittest.TestCase):
         # Non-PDF extension
         r_ext = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("notes.txt", b"%PDF-1.7\nhello", "application/pdf")},
         )
         self.assertEqual(r_ext.status_code, 400)
@@ -281,6 +329,7 @@ class TestDocumentsAPI(unittest.TestCase):
         # Unsupported content type
         r_mime = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("notes.pdf", b"%PDF-1.7\nhello", "text/plain")},
         )
         self.assertEqual(r_mime.status_code, 400)
@@ -288,6 +337,7 @@ class TestDocumentsAPI(unittest.TestCase):
         # Empty file (0 bytes)
         r_empty = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("empty.pdf", b"", "application/pdf")},
         )
         self.assertEqual(r_empty.status_code, 400)
@@ -295,6 +345,7 @@ class TestDocumentsAPI(unittest.TestCase):
         # Spoofed extension without %PDF- magic header
         r_magic = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("fake.pdf", b"NOT A REAL PDF FILE", "application/pdf")},
         )
         self.assertEqual(r_magic.status_code, 400)
@@ -302,6 +353,7 @@ class TestDocumentsAPI(unittest.TestCase):
         # Corrupt PDF bytes with %PDF- header
         r_corrupt = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("corrupt.pdf", b"%PDF-1.7\ncorrupted-binary-stream", "application/pdf")},
         )
         self.assertEqual(r_corrupt.status_code, 400)
@@ -310,6 +362,7 @@ class TestDocumentsAPI(unittest.TestCase):
         enc_bytes = _build_pdf_bytes(["Secret page text"], encrypt_password="pw123")
         r_enc = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("encrypted.pdf", enc_bytes, "application/pdf")},
         )
         self.assertEqual(r_enc.status_code, 400)
@@ -318,6 +371,7 @@ class TestDocumentsAPI(unittest.TestCase):
         blank_bytes = _build_pdf_bytes([""])
         r_blank = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("blank.pdf", blank_bytes, "application/pdf")},
         )
         self.assertEqual(r_blank.status_code, 400)
@@ -326,6 +380,7 @@ class TestDocumentsAPI(unittest.TestCase):
         valid_bytes = _build_pdf_bytes(["Valid short PDF."])
         r_bad_id = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("valid.pdf", valid_bytes, "application/pdf")},
             data={"doc_id": "../escape"},
         )
@@ -338,12 +393,13 @@ class TestDocumentsAPI(unittest.TestCase):
         self.assertGreater(len(big_bytes), 4096)
         r_big = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("oversized.pdf", big_bytes, "application/pdf")},
         )
         self.assertEqual(r_big.status_code, 413)
 
         # None of those invalid uploads should leave DB rows
-        self.assertEqual(client.get("/documents").json()["total"], 0)
+        self.assertEqual(client.get("/documents", headers=self.auth_headers).json()["total"], 0)
 
     def test_background_ingestion_failure_marks_failed_and_cleans_vectors(self) -> None:
         failing_store = _FakeVectorStore(fail_upsert=True)
@@ -352,24 +408,26 @@ class TestDocumentsAPI(unittest.TestCase):
 
         resp = client.post(
             "/documents",
+            headers=self.auth_headers,
             files={"file": ("fail_doc.pdf", pdf_bytes, "application/pdf")},
         )
         self.assertEqual(resp.status_code, 202)
+        doc_id = resp.json()["doc_id"]
 
         with self.SessionFactory() as db:
             persisted = db.execute(
-                select(Document).where(Document.doc_id == "fail_doc")
+                select(Document).where(Document.doc_id == doc_id)
             ).scalar_one()
             self.assertEqual(persisted.status, "failed")
             self.assertIsNotNone(persisted.error_message)
             self.assertIn("qdrant", (persisted.error_message or "").lower())
 
-        st = client.get("/documents/fail_doc/status").json()
+        st = client.get(f"/documents/{doc_id}/status", headers=self.auth_headers).json()
         self.assertEqual(st["status"], "failed")
         self.assertEqual(st["error_message"], persisted.error_message)
-        detail = client.get("/documents/fail_doc").json()
+        detail = client.get(f"/documents/{doc_id}", headers=self.auth_headers).json()
         self.assertEqual(detail["error_message"], persisted.error_message)
-        self.assertIn("fail_doc", failing_store.deleted_doc_ids)
+        self.assertIn(doc_id, failing_store.deleted_doc_ids)
 
     def test_delete_preserves_external_benchmark_files_and_handles_conflicts_and_qdrant_errors(self) -> None:
         external_pdf = self.tmp_path / "external_benchmark.pdf"
@@ -379,18 +437,30 @@ class TestDocumentsAPI(unittest.TestCase):
             db.add_all(
                 [
                     Document(
-                        user_id=None,
+                        user_id=self.user.id,
+                        is_shared=False,
                         doc_id="proc_doc",
                         title="Processing Doc",
                         filename="proc.pdf",
-                        file_path=str(self.upload_dir / "proc.pdf"),
+                        file_path=str(self.upload_dir / str(self.user.id) / "proc.pdf"),
                         page_count=3,
                         status="processing",
                     ),
                     Document(
                         user_id=None,
+                        is_shared=True,
                         doc_id="bench_doc",
                         title="Benchmark Doc",
+                        filename="external_benchmark.pdf",
+                        file_path=str(external_pdf),
+                        page_count=1,
+                        status="completed",
+                    ),
+                    Document(
+                        user_id=self.user.id,
+                        is_shared=False,
+                        doc_id="owned_external_ref",
+                        title="Owned External Ref",
                         filename="external_benchmark.pdf",
                         file_path=str(external_pdf),
                         page_count=1,
@@ -402,17 +472,27 @@ class TestDocumentsAPI(unittest.TestCase):
 
         # Processing conflict -> 409
         client, _store = self._make_client()
-        self.assertEqual(client.delete("/documents/proc_doc").status_code, 409)
+        self.assertEqual(client.delete("/documents/proc_doc", headers=self.auth_headers).status_code, 409)
 
-        # Qdrant delete error -> 503 and PostgreSQL row kept
+        # Shared benchmark document is read-only -> 403 Forbidden and file preserved
+        self.assertEqual(client.delete("/documents/bench_doc", headers=self.auth_headers).status_code, 403)
+        self.assertTrue(external_pdf.exists())
+
+        # Qdrant delete error on user-owned doc -> 503 and PostgreSQL row kept
         failing_del_client, _ = self._make_client(
             vector_store=_FakeVectorStore(fail_delete=True)
         )
-        self.assertEqual(failing_del_client.delete("/documents/bench_doc").status_code, 503)
-        self.assertEqual(client.get("/documents/bench_doc").status_code, 200)
+        self.assertEqual(
+            failing_del_client.delete("/documents/owned_external_ref", headers=self.auth_headers).status_code,
+            503,
+        )
+        self.assertEqual(
+            client.get("/documents/owned_external_ref", headers=self.auth_headers).status_code,
+            200,
+        )
 
-        # Successful delete on external file -> DB row deleted, external benchmark PDF untouched!
-        del_resp = client.delete("/documents/bench_doc")
+        # Successful delete on user-owned doc referencing external file -> DB row deleted, external PDF untouched!
+        del_resp = client.delete("/documents/owned_external_ref", headers=self.auth_headers)
         self.assertEqual(del_resp.status_code, 200)
         self.assertFalse(del_resp.json()["file_deleted"])
         self.assertTrue(external_pdf.exists())

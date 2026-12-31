@@ -17,6 +17,7 @@ import { CitationInspector } from "@/components/chat/CitationInspector";
 import { ConversationSidebar } from "@/components/chat/ConversationSidebar";
 import { MessageBubble } from "@/components/chat/MessageBubble";
 import { AppLayout } from "@/components/layout/AppLayout";
+import { useOptionalAuth } from "@/hooks/useAuth";
 import {
   Button,
   Card,
@@ -189,6 +190,21 @@ export function ChatPage() {
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const messageFetchControllerRef = useRef<AbortController | null>(null);
+  const auth = useOptionalAuth();
+  const currentEpoch = auth?.sessionEpoch ?? 0;
+  const activeEpochRef = useRef<number>(currentEpoch);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeEpochRef.current = currentEpoch;
+  }, [currentEpoch]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const fetchConversationsList = useCallback(async (signal?: AbortSignal) => {
     setIsLoadingConvos(true);
@@ -567,6 +583,7 @@ export function ChatPage() {
       maxRetries,
     } = params;
 
+    const requestEpoch = activeEpochRef.current;
     sendingRef.current = true;
     setIsSending(true);
     setSendError(null);
@@ -587,6 +604,9 @@ export function ChatPage() {
             ? `${trimmedContent.slice(0, 69)}…`
             : trimmedContent;
         const created = await createConversation({ title: titleSnippet });
+        if (!isMountedRef.current || requestEpoch !== activeEpochRef.current) {
+          return;
+        }
         targetConversationId = created.id;
         setActiveConversationId(created.id);
         updateConversationQueryParam(created.id);
@@ -621,6 +641,9 @@ export function ChatPage() {
         client_message_id: clientMessageId ?? undefined,
         retry_message_id: retryMessageId ?? undefined,
       });
+      if (!isMountedRef.current || requestEpoch !== activeEpochRef.current) {
+        return;
+      }
 
       pendingDraftRetryRef.current = null;
       setSavedPendingReply(null);
@@ -641,7 +664,11 @@ export function ChatPage() {
       // Synchronize conversation sidebar metadata silently without throwing if unavailable.
       void listConversations({ limit: CONVERSATION_PAGE_SIZE, offset: 0 })
         .then((res) => {
-          if (res?.items) {
+          if (
+            isMountedRef.current &&
+            requestEpoch === activeEpochRef.current &&
+            res?.items
+          ) {
             setConversations(res.items);
             setTotalConversations(res.total);
           }
@@ -651,6 +678,13 @@ export function ChatPage() {
         });
     } catch (err) {
       const apiErr = err instanceof ApiClientError ? err : null;
+      if (
+        !isMountedRef.current ||
+        requestEpoch !== activeEpochRef.current ||
+        apiErr?.isStaleSession
+      ) {
+        return;
+      }
       const errMsg =
         err instanceof Error ? err.message : "Failed to send message.";
       const mightHaveSaved =

@@ -32,6 +32,12 @@ from app.retrieval.reranker import (
     RerankerConfigurationError,
     RerankingError,
 )
+from app.retrieval.tenant import (
+    MissingTenantContextError,
+    document_access_filter,
+    parse_tenant_user_id,
+    shared_document_filter,
+)
 from app.retrieval.vector_store import (
     ALLOWED_PAYLOAD_KEYS,
     DEFAULT_UPSERT_BATCH_SIZE,
@@ -40,6 +46,7 @@ from app.retrieval.vector_store import (
     QdrantVectorStore,
     SearchResult,
     VectorStoreError,
+    build_tenant_filter,
     chunk_id_to_point_id,
 )
 
@@ -67,6 +74,7 @@ __all__ = [
     "HybridRetrievalError",
     "HybridRetriever",
     "IncompatibleCollectionError",
+    "MissingTenantContextError",
     "QdrantVectorStore",
     "RerankerConfigurationError",
     "RerankingError",
@@ -77,7 +85,11 @@ __all__ = [
     "SearchResult",
     "UnknownRetrievalMethodError",
     "VectorStoreError",
+    "build_tenant_filter",
     "chunk_id_to_point_id",
+    "document_access_filter",
+    "parse_tenant_user_id",
     "reciprocal_rank_fusion",
+    "shared_document_filter",
     "tokenize_text",
 ]

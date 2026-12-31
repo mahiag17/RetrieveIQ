@@ -85,12 +85,33 @@ class _StubDispatcher:
         self.dense_retriever = type("D", (), {"embedder": _FakeStateFlag("is_loaded", False)})()
         self.reranker = _FakeStateFlag("is_loaded", False)
 
+    def retrieve_unrestricted_for_benchmark(
+        self,
+        method: str,
+        question: str,
+        db_session: Any,
+        *,
+        top_k: int = 10,
+        candidate_k: int = 20,
+        doc_id: str | None = None,
+        trusted_benchmark: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self.retrieve(
+            method=method,
+            question=question,
+            db_session=db_session,
+            top_k=top_k,
+            candidate_k=candidate_k,
+            doc_id=doc_id,
+        )
+
     def retrieve(
         self,
         method: str,
         question: str,
         db_session: Any,
         *,
+        user_id: Any = None,
         top_k: int = 10,
         candidate_k: int = 20,
         doc_id: str | None = None,

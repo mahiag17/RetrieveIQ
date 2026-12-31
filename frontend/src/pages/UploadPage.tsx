@@ -16,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { AppLayout } from "@/components/layout/AppLayout";
+import { useOptionalAuth } from "@/hooks/useAuth";
 import {
   Badge,
   Button,
@@ -91,6 +92,21 @@ export function UploadPage() {
 
   // Recently uploaded doc IDs that should be polled even if not on the current filtered page
   const [extraTrackedDocIds, setExtraTrackedDocIds] = useState<string[]>([]);
+  const auth = useOptionalAuth();
+  const currentEpoch = auth?.sessionEpoch ?? 0;
+  const activeEpochRef = useRef<number>(currentEpoch);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeEpochRef.current = currentEpoch;
+  }, [currentEpoch]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // Delete confirmation state
   const [deleteTarget, setDeleteTarget] = useState<DocumentSummary | null>(
@@ -102,6 +118,7 @@ export function UploadPage() {
 
   const fetchDocumentsList = useCallback(
     async (signal?: AbortSignal) => {
+      const requestEpoch = activeEpochRef.current;
       setIsLoadingList(true);
       setListError(null);
       try {
@@ -111,7 +128,11 @@ export function UploadPage() {
           status: statusFilter,
           signal,
         });
-        if (signal?.aborted) {
+        if (
+          signal?.aborted ||
+          !isMountedRef.current ||
+          requestEpoch !== activeEpochRef.current
+        ) {
           return;
         }
         setDocuments(res.items);
@@ -119,8 +140,10 @@ export function UploadPage() {
       } catch (err) {
         if (
           signal?.aborted ||
+          !isMountedRef.current ||
+          requestEpoch !== activeEpochRef.current ||
           (err instanceof ApiClientError &&
-            err.message === "Request was cancelled.")
+            (err.message === "Request was cancelled." || err.isStaleSession))
         ) {
           return;
         }
@@ -339,6 +362,7 @@ export function UploadPage() {
       return;
     }
 
+    const requestEpoch = activeEpochRef.current;
     setIsUploading(true);
     setUploadError(null);
 
@@ -348,6 +372,9 @@ export function UploadPage() {
         docId: customDocId,
         title: customTitle,
       });
+      if (!isMountedRef.current || requestEpoch !== activeEpochRef.current) {
+        return;
+      }
 
       setUploadSuccess(created);
       setSelectedFile(null);
@@ -387,13 +414,22 @@ export function UploadPage() {
 
       void fetchDocumentsList();
     } catch (err) {
+      if (
+        !isMountedRef.current ||
+        requestEpoch !== activeEpochRef.current ||
+        (err instanceof ApiClientError && err.isStaleSession)
+      ) {
+        return;
+      }
       const message =
         err instanceof Error
           ? err.message
           : "Upload failed due to an unexpected error.";
       setUploadError(message);
     } finally {
-      setIsUploading(false);
+      if (isMountedRef.current) {
+        setIsUploading(false);
+      }
     }
   };
 
@@ -401,6 +437,7 @@ export function UploadPage() {
     if (!deleteTarget || isDeleting) {
       return;
     }
+    const requestEpoch = activeEpochRef.current;
     const targetDoc = deleteTarget;
     setIsDeleting(true);
     setActionError(null);
@@ -408,6 +445,9 @@ export function UploadPage() {
 
     try {
       const res = await deleteDocument(targetDoc.doc_id);
+      if (!isMountedRef.current || requestEpoch !== activeEpochRef.current) {
+        return;
+      }
       setDeleteTarget(null);
       setExtraTrackedDocIds((prev) =>
         prev.filter((id) => id !== targetDoc.doc_id),

@@ -32,7 +32,7 @@ class Settings(BaseSettings):
 
     app_name: str = "RetrieveIQ"
     app_env: str = "development"
-    app_debug: bool = True
+    app_debug: bool = False
     api_host: str = "0.0.0.0"
     api_port: int = 8000
 
@@ -119,6 +119,13 @@ class Settings(BaseSettings):
         if value < 1 or value > 1440:
             raise ValueError("ACCESS_TOKEN_EXPIRE_MINUTES must be between 1 and 1440.")
         return value
+
+    @model_validator(mode="after")
+    def _enforce_safe_debug_setting(self) -> "Settings":
+        env_name = self.app_env.strip().lower()
+        if env_name not in _DEV_OR_TEST_ENVS and self.app_debug:
+            self.app_debug = False
+        return self
 
     @model_validator(mode="after")
     def _require_jwt_secret_outside_dev_or_test(self) -> "Settings":

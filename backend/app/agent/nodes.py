@@ -2,6 +2,7 @@
 
 import logging
 import time
+import uuid
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -21,6 +22,7 @@ from app.citations.verifier import CitationVerifier
 from app.llm.base import BaseLLM
 from app.retrieval.dense import RetrievedPassage
 from app.retrieval.dispatcher import RetrievalDispatcher
+from app.retrieval.tenant import MissingTenantContextError, parse_tenant_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -124,14 +126,45 @@ def accumulate_passages(
     return combined[:max_passages]
 
 
-def make_retrieve_node(
+def _resolve_tenant_user_id(
+    state: AgentState,
+    config: Any,
+) -> uuid.UUID:
+    """Resolve and cross-check authenticated user_id from immutable config and state."""
+    if not isinstance(config, dict):
+        raise MissingTenantContextError(
+            "Agent runnable config dictionary with configurable['authenticated_user_id'] is required."
+        )
+    configurable = config.get("configurable")
+    if not isinstance(configurable, dict):
+        raise MissingTenantContextError(
+            "Agent configurable dictionary with authenticated_user_id is required."
+        )
+    if (
+        "authenticated_user_id" not in configurable
+        or configurable.get("authenticated_user_id") is None
+    ):
+        raise MissingTenantContextError(
+            "Authenticated user_id is missing from graph configurable context."
+        )
+    config_uid = parse_tenant_user_id(configurable.get("authenticated_user_id"))
+    state_uid = parse_tenant_user_id(state.get("user_id"))
+    if config_uid != state_uid:
+        raise MissingTenantContextError(
+            "Agent state user_id does not match authenticated request context."
+        )
+    return config_uid
+
+
+def _build_retrieve_node(
     dispatcher: RetrievalDispatcher | Any,
     *,
     db_session: Session | Any | None = None,
     max_accumulated_passages: int = DEFAULT_MAX_ACCUMULATED_EVIDENCE,
     timer: Callable[[], float] | None = None,
+    trusted_benchmark_unrestricted: bool = False,
 ) -> Callable[..., dict[str, Any]]:
-    """Create the LangGraph ``retrieve`` node delegating to ``RetrievalDispatcher``."""
+    """Internal helper creating either user-scoped or benchmark retrieve node."""
     clock = timer or time.perf_counter
 
     def _retrieve_node(
@@ -144,17 +177,36 @@ def make_retrieve_node(
         history_before = list(state.get("query_history") or [])
         attempt_num = len(history_before) + 1
 
+        resolved_uid: uuid.UUID | None = None
+        if not trusted_benchmark_unrestricted:
+            resolved_uid = _resolve_tenant_user_id(state, config)
+
         t0 = clock()
-        passages = list(
-            dispatcher.retrieve(
-                method=state["retrieval_method"],
-                question=query,
-                db_session=session,
-                top_k=state["top_k"],
-                candidate_k=state["candidate_k"],
-                doc_id=state.get("doc_id"),
+        if trusted_benchmark_unrestricted:
+            passages = list(
+                dispatcher.retrieve_unrestricted_for_benchmark(
+                    method=state["retrieval_method"],
+                    question=query,
+                    db_session=session,
+                    top_k=state["top_k"],
+                    candidate_k=state["candidate_k"],
+                    doc_id=state.get("doc_id"),
+                    trusted_benchmark=True,
+                )
             )
-        )
+        else:
+            assert resolved_uid is not None
+            passages = list(
+                dispatcher.retrieve(
+                    method=state["retrieval_method"],
+                    question=query,
+                    db_session=session,
+                    user_id=resolved_uid,
+                    top_k=state["top_k"],
+                    candidate_k=state["candidate_k"],
+                    doc_id=state.get("doc_id"),
+                )
+            )
         elapsed_ms = max(0.0, (clock() - t0) * 1000.0)
 
         pool: dict[str, RetrievedPassage] = dict(
@@ -182,7 +234,7 @@ def make_retrieve_node(
             len(pool),
             elapsed_ms,
         )
-        return {
+        result: dict[str, Any] = {
             "query_history": history,
             "current_passages": passages,
             "accumulated_passages": accumulated,
@@ -194,8 +246,50 @@ def make_retrieve_node(
             "abstained": False,
             "node_latencies_ms": _append_latency(state, "retrieve", elapsed_ms),
         }
+        if resolved_uid is not None:
+            result["user_id"] = str(resolved_uid)
+        return result
 
     return _retrieve_node
+
+
+def make_retrieve_node(
+    dispatcher: RetrievalDispatcher | Any,
+    *,
+    db_session: Session | Any | None = None,
+    max_accumulated_passages: int = DEFAULT_MAX_ACCUMULATED_EVIDENCE,
+    timer: Callable[[], float] | None = None,
+) -> Callable[..., dict[str, Any]]:
+    """Create the LangGraph ``retrieve`` node delegating strictly with tenant ``user_id``."""
+    return _build_retrieve_node(
+        dispatcher,
+        db_session=db_session,
+        max_accumulated_passages=max_accumulated_passages,
+        timer=timer,
+        trusted_benchmark_unrestricted=False,
+    )
+
+
+def make_benchmark_retrieve_node(
+    dispatcher: RetrievalDispatcher | Any,
+    *,
+    db_session: Session | Any | None = None,
+    max_accumulated_passages: int = DEFAULT_MAX_ACCUMULATED_EVIDENCE,
+    timer: Callable[[], float] | None = None,
+    trusted_benchmark: bool = True,
+) -> Callable[..., dict[str, Any]]:
+    """Create an explicit benchmark-only retrieve node (never wired for HTTP API routes)."""
+    if trusted_benchmark is not True:
+        raise MissingTenantContextError(
+            "make_benchmark_retrieve_node requires trusted_benchmark=True."
+        )
+    return _build_retrieve_node(
+        dispatcher,
+        db_session=db_session,
+        max_accumulated_passages=max_accumulated_passages,
+        timer=timer,
+        trusted_benchmark_unrestricted=True,
+    )
 
 
 def make_grade_node(
@@ -524,13 +618,16 @@ def make_rewrite_node(
             max_retries,
             rewritten_clean,
         )
-        return {
+        rewrite_out: dict[str, Any] = {
             "current_query": rewritten_clean,
             "retry_count": retry_count + 1,
             "accepted_passages": [],
             "abstained": False,
             "node_latencies_ms": _append_latency(state, "rewrite_query", elapsed_ms),
         }
+        if "user_id" in state and state["user_id"]:
+            rewrite_out["user_id"] = state["user_id"]
+        return rewrite_out
 
     return _rewrite_node
 

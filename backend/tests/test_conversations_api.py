@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import secrets
 import sys
 import tempfile
 import unittest
@@ -24,12 +26,13 @@ from app.agent.rewriter import BaseQueryRewriter  # noqa: E402
 from app.api.dependencies import (  # noqa: E402
     get_citation_verifier,
     get_evidence_grader,
-    get_guest_user,
     get_llm,
     get_query_rewriter,
     get_retrieval_dispatcher,
 )
+from app.auth import create_access_token, hash_password  # noqa: E402
 from app.citations.verifier import CitationVerifier  # noqa: E402
+from app.config import Settings, get_settings  # noqa: E402
 from app.db.base import Base  # noqa: E402
 from app.db.models import (  # noqa: E402
     Citation,
@@ -42,11 +45,24 @@ from app.db.models import (  # noqa: E402
 from app.db.session import create_db_engine, get_db  # noqa: E402
 from app.llm.base import BaseLLM  # noqa: E402
 from app.main import create_app  # noqa: E402
+from app.retrieval.dense import RetrievedPassage  # noqa: E402
+from app.retrieval.tenant import MissingTenantContextError  # noqa: E402
 from app.services.conversations import (  # noqa: E402
     GUEST_USER_EMAIL,
+    ConversationDatabaseError,
+    _find_message_by_client_id,
+    _get_owned_conversation,
+    _load_accessible_excerpts_by_chunk_id,
     _serialize_message,
+    create_conversation,
     create_user_message,
+    delete_conversation,
+    generate_conversation_turn,
+    get_conversation_details,
+    get_conversation_message,
     get_or_create_guest_user,
+    list_conversation_messages,
+    list_conversations,
 )
 
 
@@ -71,7 +87,7 @@ class _StubLLM(BaseLLM):
 
 
 class TestConversationsAPI(unittest.TestCase):
-    """Verify guest user, conversation CRUD, message history, isolation, and rollbacks."""
+    """Verify JWT-authenticated conversation CRUD, message history, isolation, and guest safety."""
 
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
@@ -92,12 +108,47 @@ class TestConversationsAPI(unittest.TestCase):
             expire_on_commit=False,
             class_=Session,
         )
+        self.settings = Settings(
+            _env_file=None,
+            app_env="test",
+            jwt_secret_key=secrets.token_urlsafe(48),
+        )
+        with self.SessionFactory() as db:
+            self.user_a = User(
+                email="conv-alice@retrieveiq.local",
+                password_hash=hash_password("AlicePass123!"),
+                is_active=True,
+                role="user",
+                token_version=0,
+            )
+            self.user_b = User(
+                email="conv-bob@retrieveiq.local",
+                password_hash=hash_password("BobPass123!"),
+                is_active=True,
+                role="user",
+                token_version=0,
+            )
+            db.add_all([self.user_a, self.user_b])
+            db.commit()
+            db.refresh(self.user_a)
+            db.refresh(self.user_b)
+
+        token_a, _ = create_access_token(user_id=self.user_a.id, token_version=0, settings=self.settings)
+        token_b, _ = create_access_token(user_id=self.user_b.id, token_version=0, settings=self.settings)
+        self.headers_a = {"Authorization": f"Bearer {token_a}"}
+        self.headers_b = {"Authorization": f"Bearer {token_b}"}
 
     def tearDown(self) -> None:
         self.engine.dispose()
         self.tmp_dir.cleanup()
 
-    def _make_client(self, *, active_user_id: uuid.UUID | None = None) -> TestClient:
+    def _make_client(
+        self,
+        *,
+        auth_headers: dict[str, str] | None = None,
+        dispatcher: _StubDispatcher | None = None,
+        llm: _StubLLM | None = None,
+    ) -> TestClient:
         app = create_app()
 
         def _override_db():
@@ -111,41 +162,68 @@ class TestConversationsAPI(unittest.TestCase):
                 db.close()
 
         app.dependency_overrides[get_db] = _override_db
-        app.dependency_overrides[get_retrieval_dispatcher] = lambda: _StubDispatcher()
+        app.dependency_overrides[get_settings] = lambda: self.settings
+        app.dependency_overrides[get_retrieval_dispatcher] = lambda: (dispatcher or _StubDispatcher())
         app.dependency_overrides[get_evidence_grader] = lambda: _StubGrader()
         app.dependency_overrides[get_query_rewriter] = lambda: _StubRewriter()
-        app.dependency_overrides[get_llm] = lambda: _StubLLM()
+        app.dependency_overrides[get_llm] = lambda: (llm or _StubLLM())
         app.dependency_overrides[get_citation_verifier] = lambda: CitationVerifier()
-        if active_user_id is not None:
-            def _override_user():
-                with self.SessionFactory() as db:
-                    return db.get(User, active_user_id)
 
-            app.dependency_overrides[get_guest_user] = _override_user
+        return TestClient(app, headers=self.headers_a if auth_headers is None else auth_headers)
 
-        return TestClient(app)
+    def test_all_seven_conversation_endpoints_require_auth_and_skip_agent(self) -> None:
+        class _SpyDispatcher:
+            def __init__(self) -> None:
+                self.calls = 0
 
-    def test_guest_user_created_once_and_reused_across_requests(self) -> None:
+            def retrieve(self, **_kwargs):
+                self.calls += 1
+                return []
+
+        class _SpyLLM(BaseLLM):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate_answer(self, question: str, passages) -> str:
+                self.calls += 1
+                return "Nope"
+
+        spy_disp = _SpyDispatcher()
+        spy_llm = _SpyLLM()
+        unauth = self._make_client(auth_headers={}, dispatcher=spy_disp, llm=spy_llm)  # type: ignore[arg-type]
+        cid = uuid.uuid4()
+        mid = uuid.uuid4()
+
+        for method, path, payload in (
+            ("POST", "/conversations", {"title": "Anon"}),
+            ("GET", "/conversations", None),
+            ("GET", f"/conversations/{cid}", None),
+            ("DELETE", f"/conversations/{cid}", None),
+            ("GET", f"/conversations/{cid}/messages", None),
+            ("GET", f"/conversations/{cid}/messages/{mid}", None),
+            ("POST", f"/conversations/{cid}/messages", {"role": "user", "content": "Hi"}),
+        ):
+            with self.subTest(method=method, path=path):
+                resp = unauth.request(method, path, json=payload)
+                self.assertEqual(resp.status_code, 401)
+        self.assertEqual(spy_disp.calls, 0)
+        self.assertEqual(spy_llm.calls, 0)
+
+    def test_authenticated_users_create_conversations_and_ignore_forged_user_id(self) -> None:
         client = self._make_client()
 
-        r1 = client.post("/conversations")
+        r1 = client.post("/conversations", json={"user_id": str(self.user_b.id)})
         self.assertEqual(r1.status_code, 201)
         c1 = r1.json()
         self.assertEqual(c1["title"], "New Conversation")
         self.assertEqual(c1["message_count"], 0)
+        self.assertEqual(c1["user_id"], str(self.user_a.id))
 
         r2 = client.post("/conversations", json={"title": "RAG Study"})
         self.assertEqual(r2.status_code, 201)
         c2 = r2.json()
         self.assertEqual(c2["title"], "RAG Study")
-        self.assertEqual(c2["user_id"], c1["user_id"])
-
-        with self.SessionFactory() as db:
-            users = db.execute(select(User)).scalars().all()
-            self.assertEqual(len(users), 1)
-            self.assertEqual(users[0].email, GUEST_USER_EMAIL)
-            reused = get_or_create_guest_user(db)
-            self.assertEqual(reused.id, users[0].id)
+        self.assertEqual(c2["user_id"], str(self.user_a.id))
 
     def test_list_pagination_detail_and_missing_conversation(self) -> None:
         client = self._make_client()
@@ -193,6 +271,7 @@ class TestConversationsAPI(unittest.TestCase):
         with self.SessionFactory() as db:
             doc = Document(
                 user_id=None,
+                is_shared=True,
                 doc_id="bert",
                 title="BERT: Pre-training of Deep Bidirectional Transformers",
                 filename="bert.pdf",
@@ -249,12 +328,11 @@ class TestConversationsAPI(unittest.TestCase):
         # Seed 3 rapid user messages in Convo A via service to test pure message pagination/ordering
         created_ids: list[str] = []
         with self.SessionFactory() as db:
-            guest = get_or_create_guest_user(db)
             for idx in range(3):
                 saved = create_user_message(
                     db,
                     conversation_id=uuid.UUID(c_a),
-                    user_id=guest.id,
+                    user_id=self.user_a.id,
                     role="user",
                     content=f"Question {idx}",
                 )
@@ -267,6 +345,7 @@ class TestConversationsAPI(unittest.TestCase):
         with self.SessionFactory() as db:
             doc = Document(
                 user_id=None,
+                is_shared=True,
                 doc_id="rag",
                 title="Retrieval-Augmented Generation",
                 filename="rag.pdf",
@@ -393,41 +472,125 @@ class TestConversationsAPI(unittest.TestCase):
         )
         self.assertEqual(client.get(f"/conversations/{missing_id}/messages").status_code, 404)
 
-    def test_user_scoping_prevents_accessing_another_users_conversation(self) -> None:
+    def test_user_scoping_and_legacy_guest_isolation_via_real_jwt(self) -> None:
+        # Seed legacy guest user with pre-existing conversation, messages, and citation.
+        guest_chunk_id = "guest_legacy_ref_p0001_c0000_1234567890ab"
         with self.SessionFactory() as db:
-            u1 = User(email="alice@retrieveiq.local", password_hash="pw1")
-            u2 = User(email="bob@retrieveiq.local", password_hash="pw2")
-            db.add_all([u1, u2])
+            guest = get_or_create_guest_user(db)
+            self.assertFalse(guest.is_active)
+            self.assertEqual(guest.role, "guest")
+            guest_doc = Document(
+                user_id=None,
+                is_shared=True,
+                doc_id="guest_legacy_ref",
+                title="Guest Legacy Reference Paper",
+                filename="guest_legacy_ref.pdf",
+                file_path="backend/data/papers/guest_legacy_ref.pdf",
+                page_count=1,
+                status="completed",
+            )
+            db.add(guest_doc)
+            db.flush()
+            guest_chunk = DocumentChunk(
+                chunk_id=guest_chunk_id,
+                document_id=guest_doc.id,
+                doc_id=guest_doc.doc_id,
+                page=1,
+                text="Supporting passage cited by a legacy guest conversation.",
+            )
+            db.add(guest_chunk)
+            guest_convo = Conversation(user_id=guest.id, title="Legacy Guest Thread")
+            db.add(guest_convo)
+            db.flush()
+            guest_msg = Message(
+                conversation_id=guest_convo.id,
+                role="user",
+                content="Legacy guest secret question",
+            )
+            guest_asst_msg = Message(
+                conversation_id=guest_convo.id,
+                role="assistant",
+                content="Legacy guest grounded answer [1].",
+            )
+            db.add_all([guest_msg, guest_asst_msg])
+            db.flush()
+            guest_citation = Citation(
+                message_id=guest_asst_msg.id,
+                chunk_id=guest_chunk.chunk_id,
+                doc_id=guest_doc.doc_id,
+                page=1,
+                citation_number=1,
+            )
+            db.add(guest_citation)
             db.commit()
-            u1_id, u2_id = u1.id, u2.id
+            guest_user_id = guest.id
+            guest_convo_id = str(guest_convo.id)
+            guest_msg_id = str(guest_msg.id)
+            guest_asst_msg_id = str(guest_asst_msg.id)
+            guest_citation_id = str(guest_citation.id)
 
-        alice_client = self._make_client(active_user_id=u1_id)
-        bob_client = self._make_client(active_user_id=u2_id)
+        alice_client = self._make_client(auth_headers=self.headers_a)
+        bob_client = self._make_client(auth_headers=self.headers_b)
 
         alice_convo_id = alice_client.post("/conversations", json={"title": "Alice Secret"}).json()["id"]
-        alice_client.post(
+        alice_turn = alice_client.post(
             f"/conversations/{alice_convo_id}/messages",
-            json={"role": "user", "content": "Alice message"},
+            json={"role": "user", "content": "Alice message", "user_id": str(self.user_b.id)},
         )
+        self.assertEqual(alice_turn.status_code, 201)
+        alice_msg_id = alice_turn.json()["user_message"]["id"]
 
-        # Bob cannot list, read, message, or delete Alice's conversation
+        # Bob and Alice cannot see each other's or legacy guest conversations/messages.
+        for other_client, target_cid, target_mid in (
+            (bob_client, alice_convo_id, alice_msg_id),
+            (alice_client, guest_convo_id, guest_msg_id),
+            (bob_client, guest_convo_id, guest_msg_id),
+        ):
+            self.assertEqual(other_client.get(f"/conversations/{target_cid}").status_code, 404)
+            self.assertEqual(other_client.get(f"/conversations/{target_cid}/messages").status_code, 404)
+            self.assertEqual(other_client.get(f"/conversations/{target_cid}/messages/{target_mid}").status_code, 404)
+            self.assertEqual(
+                other_client.post(
+                    f"/conversations/{target_cid}/messages",
+                    json={"role": "user", "content": "Hijack"},
+                ).status_code,
+                404,
+            )
+            self.assertEqual(other_client.delete(f"/conversations/{target_cid}").status_code, 404)
+
         self.assertEqual(bob_client.get("/conversations").json()["total"], 0)
-        self.assertEqual(bob_client.get(f"/conversations/{alice_convo_id}").status_code, 404)
-        self.assertEqual(bob_client.get(f"/conversations/{alice_convo_id}/messages").status_code, 404)
-        self.assertEqual(
-            bob_client.post(
-                f"/conversations/{alice_convo_id}/messages",
-                json={"role": "user", "content": "Hijack"},
-            ).status_code,
-            404,
-        )
-        self.assertEqual(bob_client.delete(f"/conversations/{alice_convo_id}").status_code, 404)
+        self.assertEqual(alice_client.get("/conversations").json()["total"], 1)
         self.assertEqual(alice_client.get(f"/conversations/{alice_convo_id}").status_code, 200)
+
+        # Legacy guest records remain completely intact in PostgreSQL/DB.
+        with self.SessionFactory() as db:
+            kept_convo = db.get(Conversation, uuid.UUID(guest_convo_id))
+            kept_msg = db.get(Message, uuid.UUID(guest_msg_id))
+            kept_asst_msg = db.get(Message, uuid.UUID(guest_asst_msg_id))
+            kept_citation = db.get(Citation, uuid.UUID(guest_citation_id))
+            self.assertIsNotNone(kept_convo)
+            self.assertIsNotNone(kept_msg)
+            self.assertIsNotNone(kept_asst_msg)
+            self.assertIsNotNone(kept_citation)
+            assert kept_convo is not None
+            assert kept_msg is not None
+            assert kept_asst_msg is not None
+            assert kept_citation is not None
+            self.assertEqual(kept_convo.user_id, guest_user_id)
+            self.assertEqual(kept_convo.title, "Legacy Guest Thread")
+            self.assertEqual(kept_msg.conversation_id, kept_convo.id)
+            self.assertEqual(kept_asst_msg.conversation_id, kept_convo.id)
+            self.assertEqual(kept_citation.id, uuid.UUID(guest_citation_id))
+            self.assertEqual(kept_citation.message_id, kept_asst_msg.id)
+            self.assertEqual(kept_citation.message.conversation_id, kept_convo.id)
+            self.assertEqual(kept_citation.chunk_id, guest_chunk_id)
+            self.assertEqual(kept_citation.doc_id, "guest_legacy_ref")
+            self.assertEqual(kept_citation.page, 1)
+            self.assertEqual(kept_citation.citation_number, 1)
 
     def test_database_error_rolls_back_and_returns_503(self) -> None:
         app = create_app()
         fake_session = self.SessionFactory()
-        fake_user = get_or_create_guest_user(fake_session)
 
         def _failing_db():
             try:
@@ -437,8 +600,8 @@ class TestConversationsAPI(unittest.TestCase):
                 raise
 
         app.dependency_overrides[get_db] = _failing_db
-        app.dependency_overrides[get_guest_user] = lambda: fake_user
-        client = TestClient(app)
+        app.dependency_overrides[get_settings] = lambda: self.settings
+        client = TestClient(app, headers=self.headers_a)
 
         try:
             with patch.object(
@@ -478,6 +641,7 @@ class TestConversationsAPI(unittest.TestCase):
         with self.SessionFactory() as db:
             doc = Document(
                 user_id=None,
+                is_shared=True,
                 doc_id="colbert",
                 title="ColBERT: Efficient Passage Search",
                 filename="colbert.pdf",
@@ -623,9 +787,529 @@ class TestConversationsAPI(unittest.TestCase):
         )
         detached_cit.chunk = None  # type: ignore[assignment]
         detached_msg.citations = [detached_cit]
-        serialized = _serialize_message(detached_msg)
-        self.assertIsNone(serialized["citations"][0]["excerpt"])
-        self.assertEqual(serialized["citations"][0]["document_title"], "detached_doc")
+        with self.SessionFactory() as db:
+            serialized = _serialize_message(detached_msg, db=db, user_id=self.user_a.id)
+            self.assertIsNone(serialized["citations"][0]["excerpt"])
+            self.assertEqual(serialized["citations"][0]["document_title"], "detached_doc")
+            with self.assertRaises(MissingTenantContextError):
+                _serialize_message(detached_msg, db=db, user_id=None)
+
+    def test_database_error_sanitized_across_services_and_logged_server_side(self) -> None:
+        client = self._make_client()
+        cid = uuid.UUID(client.post("/conversations", json={"title": "Err Test"}).json()["id"])
+        raw_secret_err = "FATAL: password authentication failed for postgresql://dbuser:s3cr3t@host/db"
+
+        with self.SessionFactory() as db:
+            orig_execute = Session.execute
+
+            def _boom_execute(self_sess, statement, *args, **kwargs):
+                sql_str = str(statement)
+                if "conversations" in sql_str and "messages" not in sql_str:
+                    raise OperationalError("SELECT * FROM conversations", {}, Exception(raw_secret_err))
+                return orig_execute(self_sess, statement, *args, **kwargs)
+
+            svc_logger = logging.getLogger("app.services.conversations")
+            prev_disabled = svc_logger.disabled
+            svc_logger.disabled = False
+            try:
+                with self.assertLogs("app.services.conversations", level="ERROR") as log_ctx:
+                    with patch.object(Session, "execute", autospec=True, side_effect=_boom_execute):
+                        resp = client.get("/conversations")
+                        with self.assertRaises(ConversationDatabaseError) as exc_ctx:
+                            list_conversations(db, user_id=self.user_a.id)
+            finally:
+                svc_logger.disabled = prev_disabled
+
+            self.assertEqual(resp.status_code, 503)
+            self.assertEqual(resp.json()["detail"], "Failed to list conversations.")
+            self.assertEqual(str(exc_ctx.exception), "Conversation database service is unavailable.")
+            self.assertNotIn("postgresql://", resp.text)
+            self.assertNotIn("s3cr3t", resp.text)
+            self.assertNotIn("SELECT * FROM conversations", resp.text)
+            self.assertNotIn("s3cr3t", str(exc_ctx.exception))
+            self.assertTrue(any("Database failure" in rec for rec in log_ctx.output))
+            self.assertIsNotNone(cid)
+
+    def test_tenant_uuid_validation_across_all_conversation_helpers_before_db_queries(self) -> None:
+        client = self._make_client()
+        cid = uuid.UUID(client.post("/conversations", json={"title": "UUID Guard"}).json()["id"])
+        saved_msg = client.post(
+            f"/conversations/{cid}/messages",
+            json={"role": "user", "content": "Hello", "client_message_id": "uuid-guard-1"},
+        )
+        # Stub agent abstains or fails gracefully if not triggered; seed message via service instead.
+        with self.SessionFactory() as db:
+            seeded = create_user_message(
+                db,
+                conversation_id=cid,
+                user_id=str(self.user_a.id),
+                role="user",
+                content="Valid string UUID accepted",
+                client_message_id="uuid-guard-msg",
+            )
+            mid = seeded["id"]
+
+            query_count = 0
+
+            def _count_queries(*_args):
+                nonlocal query_count
+                query_count += 1
+
+            event.listen(self.engine, "before_cursor_execute", _count_queries)
+            try:
+                bad_ids: tuple[object, ...] = (None, "", "   ", "not-a-uuid", True, 12345)
+                for bad_id in bad_ids:
+                    query_count = 0
+                    with self.assertRaises(MissingTenantContextError):
+                        _get_owned_conversation(db, conversation_id=cid, user_id=bad_id)  # type: ignore[arg-type]
+                    with self.assertRaises(MissingTenantContextError):
+                        create_conversation(db, user_id=bad_id, title="Bad")  # type: ignore[arg-type]
+                    with self.assertRaises(MissingTenantContextError):
+                        list_conversations(db, user_id=bad_id)  # type: ignore[arg-type]
+                    with self.assertRaises(MissingTenantContextError):
+                        get_conversation_details(db, conversation_id=cid, user_id=bad_id)  # type: ignore[arg-type]
+                    with self.assertRaises(MissingTenantContextError):
+                        delete_conversation(db, conversation_id=cid, user_id=bad_id)  # type: ignore[arg-type]
+                    with self.assertRaises(MissingTenantContextError):
+                        list_conversation_messages(db, conversation_id=cid, user_id=bad_id)  # type: ignore[arg-type]
+                    with self.assertRaises(MissingTenantContextError):
+                        get_conversation_message(db, conversation_id=cid, message_id=mid, user_id=bad_id)  # type: ignore[arg-type]
+                    with self.assertRaises(MissingTenantContextError):
+                        create_user_message(db, conversation_id=cid, user_id=bad_id, role="user", content="x")  # type: ignore[arg-type]
+                    with self.assertRaises(MissingTenantContextError):
+                        generate_conversation_turn(
+                            db,
+                            conversation_id=cid,
+                            user_id=bad_id,  # type: ignore[arg-type]
+                            role="user",
+                            content="x",
+                            dispatcher=_StubDispatcher(),
+                            grader=_StubGrader(),
+                            rewriter=_StubRewriter(),
+                            llm=_StubLLM(),
+                            verifier=CitationVerifier(),
+                        )
+                    with self.assertRaises(MissingTenantContextError):
+                        _find_message_by_client_id(
+                            db,
+                            conversation_id=cid,
+                            user_id=bad_id,  # type: ignore[arg-type]
+                            client_message_id="uuid-guard-msg",
+                        )
+                    self.assertEqual(query_count, 0, f"DB query executed for invalid user_id={bad_id!r}")
+            finally:
+                event.remove(self.engine, "before_cursor_execute", _count_queries)
+
+            # Valid string UUID form succeeds for owned records; cross-user UUID raises not-found.
+            self.assertEqual(
+                get_conversation_details(db, conversation_id=cid, user_id=str(self.user_a.id))["id"],
+                cid,
+            )
+            self.assertIsNotNone(saved_msg)
+
+    def test_citation_excerpt_tenant_isolation_across_four_document_classes(self) -> None:
+        client_a = self._make_client(auth_headers=self.headers_a)
+        cid = uuid.UUID(client_a.post("/conversations", json={"title": "Excerpt Isolation"}).json()["id"])
+
+        with self.SessionFactory() as db:
+            doc_a = Document(
+                user_id=self.user_a.id,
+                is_shared=False,
+                doc_id="user_a_private",
+                title="Alice Private Paper",
+                filename="alice.pdf",
+                file_path="backend/data/uploads/alice.pdf",
+                page_count=3,
+                status="completed",
+            )
+            doc_shared = Document(
+                user_id=None,
+                is_shared=True,
+                doc_id="shared_bench",
+                title="Shared Benchmark Paper",
+                filename="shared.pdf",
+                file_path="backend/data/papers/shared.pdf",
+                page_count=5,
+                status="completed",
+            )
+            doc_b = Document(
+                user_id=self.user_b.id,
+                is_shared=False,
+                doc_id="user_b_private",
+                title="Bob Secret Paper",
+                filename="bob.pdf",
+                file_path="backend/data/uploads/bob.pdf",
+                page_count=4,
+                status="completed",
+            )
+            doc_legacy_unowned = Document(
+                user_id=None,
+                is_shared=False,
+                doc_id="legacy_unowned_private",
+                title="Legacy Unowned Private Paper",
+                filename="legacy.pdf",
+                file_path="backend/data/uploads/legacy.pdf",
+                page_count=2,
+                status="completed",
+            )
+            db.add_all([doc_a, doc_shared, doc_b, doc_legacy_unowned])
+            db.flush()
+
+            ch_a = DocumentChunk(
+                chunk_id="chunk_a_priv",
+                document_id=doc_a.id,
+                doc_id=doc_a.doc_id,
+                page=1,
+                text="Alice private supporting excerpt.",
+            )
+            ch_shared = DocumentChunk(
+                chunk_id="chunk_shared_bench",
+                document_id=doc_shared.id,
+                doc_id=doc_shared.doc_id,
+                page=2,
+                text="Shared benchmark supporting excerpt.",
+            )
+            ch_b = DocumentChunk(
+                chunk_id="chunk_b_priv",
+                document_id=doc_b.id,
+                doc_id=doc_b.doc_id,
+                page=3,
+                text="SECRET BOB PRIVATE EXCERPT MUST NOT LEAK.",
+            )
+            ch_legacy = DocumentChunk(
+                chunk_id="chunk_legacy_unowned",
+                document_id=doc_legacy_unowned.id,
+                doc_id=doc_legacy_unowned.doc_id,
+                page=4,
+                text="LEGACY UNOWNED PRIVATE EXCERPT MUST NOT LEAK.",
+            )
+            db.add_all([ch_a, ch_shared, ch_b, ch_legacy])
+            db.flush()
+
+            u_ts = datetime(2026, 12, 31, 12, 0, 0, tzinfo=timezone.utc)
+            a_ts = datetime(2026, 12, 31, 12, 0, 1, tzinfo=timezone.utc)
+            u_msg = Message(
+                conversation_id=cid,
+                role="user",
+                content="Check all four citations",
+                client_message_id="isolation-replay-id",
+                created_at=u_ts,
+            )
+            a_msg = Message(
+                conversation_id=cid,
+                role="assistant",
+                content="Answer [1][2][3][4].",
+                created_at=a_ts,
+            )
+            db.add_all([u_msg, a_msg])
+            db.flush()
+            db.add_all(
+                [
+                    Citation(message_id=a_msg.id, chunk_id=ch_a.chunk_id, doc_id=doc_a.doc_id, page=1, citation_number=1),
+                    Citation(message_id=a_msg.id, chunk_id=ch_shared.chunk_id, doc_id=doc_shared.doc_id, page=2, citation_number=2),
+                    Citation(message_id=a_msg.id, chunk_id=ch_b.chunk_id, doc_id=doc_b.doc_id, page=3, citation_number=3),
+                    Citation(message_id=a_msg.id, chunk_id=ch_legacy.chunk_id, doc_id=doc_legacy_unowned.doc_id, page=4, citation_number=4),
+                ]
+            )
+            db.commit()
+            a_msg_id = a_msg.id
+
+        def _assert_four_citations(cits: list[dict]) -> None:
+            self.assertEqual([c["citation_number"] for c in cits], [1, 2, 3, 4])
+            self.assertEqual([c["page"] for c in cits], [1, 2, 3, 4])
+            # 1. Own private doc -> visible
+            self.assertEqual(cits[0]["document_title"], "Alice Private Paper")
+            self.assertEqual(cits[0]["excerpt"], "Alice private supporting excerpt.")
+            # 2. Shared benchmark -> visible
+            self.assertEqual(cits[1]["document_title"], "Shared Benchmark Paper")
+            self.assertEqual(cits[1]["excerpt"], "Shared benchmark supporting excerpt.")
+            # 3. User B private doc -> redacted
+            self.assertEqual(cits[2]["doc_id"], "user_b_private")
+            self.assertEqual(cits[2]["document_title"], "user_b_private")
+            self.assertIsNone(cits[2]["excerpt"])
+            # 4. Legacy unowned private doc -> redacted
+            self.assertEqual(cits[3]["doc_id"], "legacy_unowned_private")
+            self.assertEqual(cits[3]["document_title"], "legacy_unowned_private")
+            self.assertIsNone(cits[3]["excerpt"])
+
+        # List endpoint
+        list_resp = client_a.get(f"/conversations/{cid}/messages")
+        self.assertEqual(list_resp.status_code, 200)
+        asst_items = [m for m in list_resp.json()["items"] if m["role"] == "assistant"]
+        _assert_four_citations(asst_items[0]["citations"])
+
+        # Single message endpoint + helper + replay paths
+        with self.SessionFactory() as db:
+            single = get_conversation_message(
+                db,
+                conversation_id=cid,
+                message_id=a_msg_id,
+                user_id=self.user_a.id,
+            )
+            _assert_four_citations(single["citations"])
+
+            found_u = _find_message_by_client_id(
+                db,
+                conversation_id=cid,
+                user_id=self.user_a.id,
+                client_message_id="isolation-replay-id",
+            )
+            self.assertIsNotNone(found_u)
+            self.assertIsNone(
+                _find_message_by_client_id(
+                    db,
+                    conversation_id=cid,
+                    user_id=self.user_b.id,
+                    client_message_id="isolation-replay-id",
+                )
+            )
+            accessible_map = _load_accessible_excerpts_by_chunk_id(
+                db,
+                chunk_ids=["chunk_a_priv", "chunk_shared_bench", "chunk_b_priv", "chunk_legacy_unowned"],
+                user_id=self.user_a.id,
+            )
+            self.assertEqual(set(accessible_map.keys()), {"chunk_a_priv", "chunk_shared_bench"})
+            with self.assertRaises(MissingTenantContextError):
+                _load_accessible_excerpts_by_chunk_id(
+                    db,
+                    chunk_ids=["chunk_a_priv"],
+                    user_id=None,  # type: ignore[arg-type]
+                )
+
+            replay_turn = generate_conversation_turn(
+                db,
+                conversation_id=cid,
+                user_id=self.user_a.id,
+                role="user",
+                content="Check all four citations",
+                client_message_id="isolation-replay-id",
+                dispatcher=_StubDispatcher(),
+                grader=_StubGrader(),
+                rewriter=_StubRewriter(),
+                llm=_StubLLM(),
+                verifier=CitationVerifier(),
+            )
+            _assert_four_citations(replay_turn["citations"])
+            _assert_four_citations(replay_turn["assistant_message"]["citations"])
+
+    def test_post_commit_excerpt_failure_replays_persisted_turn_without_duplicates(self) -> None:
+        chunk_id = "attention_p0001_c0000_9999aaaa0000"
+        doc_id = "attention_is_all_you_need"
+        doc_title = "Attention Is All You Need"
+        chunk_text = "Scaled dot-product attention computes attention weights."
+
+        class _CountingDispatcher:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def retrieve(self, **_kwargs):
+                self.calls += 1
+                return [
+                    RetrievedPassage(
+                        chunk_id=chunk_id,
+                        doc_id=doc_id,
+                        document_title=doc_title,
+                        page=1,
+                        text=chunk_text,
+                        score=0.95,
+                    )
+                ]
+
+        class _CountingGrader(BaseEvidenceGrader):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def grade(self, question: str, passages):
+                self.calls += 1
+                return EvidenceGradingResult(
+                    grade="sufficient",
+                    reason="Passage directly supports the answer.",
+                    relevant_chunk_ids=[chunk_id],
+                )
+
+        class _CountingRewriter(BaseQueryRewriter):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def rewrite(self, original_question: str, current_query: str, query_history, grade_reason: str) -> str:
+                self.calls += 1
+                return f"{current_query} rewritten"
+
+        class _CountingLLM(BaseLLM):
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def generate_answer(self, question: str, passages) -> str:
+                self.calls += 1
+                return "Scaled dot-product attention computes attention weights [1]."
+
+        client = self._make_client(auth_headers=self.headers_a)
+        cid = uuid.UUID(client.post("/conversations", json={"title": "Post-Commit Replay"}).json()["id"])
+
+        with self.SessionFactory() as db:
+            doc = Document(
+                user_id=None,
+                is_shared=True,
+                doc_id=doc_id,
+                title=doc_title,
+                filename="attention.pdf",
+                file_path="backend/data/papers/attention.pdf",
+                page_count=15,
+                status="completed",
+            )
+            db.add(doc)
+            db.flush()
+            db.add(
+                DocumentChunk(
+                    chunk_id=chunk_id,
+                    document_id=doc.id,
+                    doc_id=doc_id,
+                    page=1,
+                    text=chunk_text,
+                )
+            )
+            db.commit()
+
+        dispatcher = _CountingDispatcher()
+        grader = _CountingGrader()
+        rewriter = _CountingRewriter()
+        llm = _CountingLLM()
+        verifier = CitationVerifier()
+        client_msg_id = f"post-commit-replay-{uuid.uuid4()}"
+
+        def _fail_after_commit(db_sess, *, chunk_ids, user_id):
+            # Verify persistence already committed before excerpt loading runs.
+            with self.SessionFactory() as probe_db:
+                committed_msgs = (
+                    probe_db.execute(
+                        select(Message)
+                        .where(Message.conversation_id == cid)
+                        .order_by(Message.created_at.asc(), Message.id.asc())
+                    )
+                    .scalars()
+                    .all()
+                )
+                self.assertEqual([m.role for m in committed_msgs], ["user", "assistant"])
+                committed_cits = (
+                    probe_db.execute(
+                        select(Citation).where(Citation.message_id == committed_msgs[1].id)
+                    )
+                    .scalars()
+                    .all()
+                )
+                self.assertEqual(len(committed_cits), 1)
+                self.assertEqual(committed_cits[0].chunk_id, chunk_id)
+            raise ConversationDatabaseError("Conversation database service is unavailable.")
+
+        with self.SessionFactory() as db:
+            with patch(
+                "app.services.conversations._load_accessible_excerpts_by_chunk_id",
+                side_effect=_fail_after_commit,
+            ) as mock_loader:
+                with self.assertRaises(ConversationDatabaseError):
+                    generate_conversation_turn(
+                        db,
+                        conversation_id=cid,
+                        user_id=self.user_a.id,
+                        role="user",
+                        content="How does scaled dot-product attention work?",
+                        client_message_id=client_msg_id,
+                        dispatcher=dispatcher,
+                        grader=grader,
+                        rewriter=rewriter,
+                        llm=llm,
+                        verifier=verifier,
+                    )
+                self.assertEqual(mock_loader.call_count, 1)
+
+        self.assertEqual(dispatcher.calls, 1)
+        self.assertEqual(grader.calls, 1)
+        self.assertEqual(rewriter.calls, 0)
+        self.assertEqual(llm.calls, 1)
+
+        with self.SessionFactory() as db:
+            msgs_before = (
+                db.execute(
+                    select(Message)
+                    .where(Message.conversation_id == cid)
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            self.assertEqual([m.role for m in msgs_before], ["user", "assistant"])
+            user_msg_id = msgs_before[0].id
+            asst_msg_id = msgs_before[1].id
+            cits_before = (
+                db.execute(
+                    select(Citation).where(Citation.message_id == asst_msg_id)
+                )
+                .scalars()
+                .all()
+            )
+            self.assertEqual(len(cits_before), 1)
+            cit_id = cits_before[0].id
+
+        # Patch is now restored; retry with the same conversation_id, user_id, and client_message_id.
+        with self.SessionFactory() as db:
+            replayed = generate_conversation_turn(
+                db,
+                conversation_id=cid,
+                user_id=self.user_a.id,
+                role="user",
+                content="How does scaled dot-product attention work?",
+                client_message_id=client_msg_id,
+                dispatcher=dispatcher,
+                grader=grader,
+                rewriter=rewriter,
+                llm=llm,
+                verifier=verifier,
+            )
+
+        self.assertEqual(replayed["conversation_id"], cid)
+        self.assertEqual(replayed["user_message"]["id"], user_msg_id)
+        self.assertEqual(replayed["assistant_message"]["id"], asst_msg_id)
+        self.assertEqual(
+            replayed["assistant_message"]["content"],
+            "Scaled dot-product attention computes attention weights [1].",
+        )
+        self.assertEqual(len(replayed["citations"]), 1)
+        self.assertEqual(replayed["citations"][0]["id"], cit_id)
+        self.assertEqual(replayed["citations"][0]["chunk_id"], chunk_id)
+        self.assertEqual(replayed["citations"][0]["doc_id"], doc_id)
+        self.assertEqual(replayed["citations"][0]["document_title"], doc_title)
+        self.assertEqual(replayed["citations"][0]["page"], 1)
+        self.assertEqual(replayed["citations"][0]["citation_number"], 1)
+        self.assertEqual(replayed["citations"][0]["excerpt"], chunk_text)
+        self.assertEqual(replayed["assistant_message"]["citations"], replayed["citations"])
+        self.assertEqual(replayed["retrieval_attempts"], 0)
+        self.assertEqual(replayed["retry_count"], 0)
+
+        # Retry did not invoke any agent component again.
+        self.assertEqual(dispatcher.calls, 1)
+        self.assertEqual(grader.calls, 1)
+        self.assertEqual(rewriter.calls, 0)
+        self.assertEqual(llm.calls, 1)
+
+        with self.SessionFactory() as db:
+            msgs_after = (
+                db.execute(
+                    select(Message)
+                    .where(Message.conversation_id == cid)
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                )
+                .scalars()
+                .all()
+            )
+            self.assertEqual([m.id for m in msgs_after], [user_msg_id, asst_msg_id])
+            cits_after = (
+                db.execute(
+                    select(Citation).where(Citation.message_id == asst_msg_id)
+                )
+                .scalars()
+                .all()
+            )
+            self.assertEqual([c.id for c in cits_after], [cit_id])
 
 
 if __name__ == "__main__":

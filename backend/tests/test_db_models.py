@@ -90,6 +90,7 @@ class TestDatabaseSchemaAndModels(unittest.TestCase):
             "documents": {
                 "id",
                 "user_id",
+                "is_shared",
                 "doc_id",
                 "title",
                 "filename",
@@ -365,9 +366,9 @@ class TestAlembicConfiguration(unittest.TestCase):
 
         script_dir = ScriptDirectory.from_config(cfg)
         heads = script_dir.get_heads()
-        self.assertEqual(heads, ["c03b8e2d403b"])
-        head_rev = script_dir.get_revision("c03b8e2d403b")
-        self.assertEqual(head_rev.down_revision, "8a441b7a7554")
+        self.assertEqual(heads, ["0391d5f854d9"])
+        head_rev = script_dir.get_revision("0391d5f854d9")
+        self.assertEqual(head_rev.down_revision, "c03b8e2d403b")
 
         sql_buffer = io.StringIO()
         with redirect_stdout(sql_buffer):
@@ -385,14 +386,13 @@ class TestAlembicConfiguration(unittest.TestCase):
         self.assertIn("ALTER TABLE users ADD COLUMN is_active BOOLEAN", rendered_upgrade)
         self.assertIn("ALTER TABLE users ADD COLUMN role VARCHAR(32)", rendered_upgrade)
         self.assertIn("ALTER TABLE users ADD COLUMN token_version INTEGER", rendered_upgrade)
+        self.assertIn("ALTER TABLE documents ADD COLUMN is_shared BOOLEAN", rendered_upgrade)
 
         down_buffer = io.StringIO()
         with redirect_stdout(down_buffer):
-            alembic_command.downgrade(cfg, "c03b8e2d403b:8a441b7a7554", sql=True)
+            alembic_command.downgrade(cfg, "0391d5f854d9:c03b8e2d403b", sql=True)
         rendered_downgrade = down_buffer.getvalue()
-        self.assertIn("ALTER TABLE users DROP COLUMN token_version", rendered_downgrade)
-        self.assertIn("ALTER TABLE users DROP COLUMN role", rendered_downgrade)
-        self.assertIn("ALTER TABLE users DROP COLUMN is_active", rendered_downgrade)
+        self.assertIn("ALTER TABLE documents DROP COLUMN is_shared", rendered_downgrade)
 
     def test_alembic_upgrade_and_downgrade_on_isolated_sqlite_db(self) -> None:
         """Verify Alembic upgrade and downgrade cleanly apply and revert Stage 2.1, Stage 5, and idempotency columns."""
@@ -428,9 +428,19 @@ class TestAlembicConfiguration(unittest.TestCase):
                 user_cols_before = {col["name"] for col in inspect(eng).get_columns("users")}
                 self.assertNotIn("is_active", user_cols_before)
 
-                alembic_command.upgrade(cfg, "head")
+                alembic_command.upgrade(cfg, "c03b8e2d403b")
                 user_cols_after = {col["name"] for col in inspect(eng).get_columns("users")}
                 self.assertTrue({"is_active", "role", "token_version"}.issubset(user_cols_after))
+                doc_cols_before_shared = {col["name"] for col in inspect(eng).get_columns("documents")}
+                self.assertNotIn("is_shared", doc_cols_before_shared)
+
+                alembic_command.upgrade(cfg, "head")
+                doc_cols_after_shared = {col["name"] for col in inspect(eng).get_columns("documents")}
+                self.assertIn("is_shared", doc_cols_after_shared)
+
+                alembic_command.downgrade(cfg, "c03b8e2d403b")
+                doc_cols_reverted_shared = {col["name"] for col in inspect(eng).get_columns("documents")}
+                self.assertNotIn("is_shared", doc_cols_reverted_shared)
 
                 alembic_command.downgrade(cfg, "8a441b7a7554")
                 user_cols_reverted = {col["name"] for col in inspect(eng).get_columns("users")}

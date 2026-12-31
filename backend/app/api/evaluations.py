@@ -8,6 +8,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Path as ApiPath, Query, status
 from sqlalchemy.orm import Session
 
+from app.api.dependencies import get_current_user
 from app.api.schemas import (
     ErrorResponse,
     EvaluationQuestionItemResponse,
@@ -17,6 +18,7 @@ from app.api.schemas import (
     EvaluationRunListResponse,
     EvaluationRunSummaryResponse,
 )
+from app.db.models import User
 from app.db.session import get_db
 from app.services.evaluations import (
     EvaluationDatabaseError,
@@ -48,6 +50,7 @@ def _normalize_optional_filter(value: str | None, field_name: str) -> str | None
     response_model=EvaluationRunListResponse,
     summary="List recorded evaluation runs",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         503: {"model": ErrorResponse, "description": "Database unavailable while listing evaluation runs."},
     },
 )
@@ -61,6 +64,7 @@ def list_evaluations_endpoint(
         max_length=32,
         description="Optional run status filter (e.g., pending, running, completed, completed_with_errors, failed).",
     ),
+    _current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> EvaluationRunListResponse:
     """Return a paginated list of evaluation runs without large per-question payloads."""
@@ -91,12 +95,14 @@ def list_evaluations_endpoint(
     response_model=EvaluationRunDetailResponse,
     summary="Get full evaluation run details",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         404: {"model": ErrorResponse, "description": "Evaluation run not found."},
         503: {"model": ErrorResponse, "description": "Database unavailable while fetching evaluation run."},
     },
 )
 def get_evaluation_detail_endpoint(
     run_id: UUID = ApiPath(..., description="Evaluation run UUID."),
+    _current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> EvaluationRunDetailResponse:
     """Return the complete stored EvaluationRun record including full metrics and config."""
@@ -131,12 +137,14 @@ def get_evaluation_detail_endpoint(
     response_model=EvaluationRunSummaryResponse,
     summary="Get frontend-friendly evaluation summary",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         404: {"model": ErrorResponse, "description": "Evaluation run not found."},
         503: {"model": ErrorResponse, "description": "Database unavailable while fetching evaluation summary."},
     },
 )
 def get_evaluation_summary_endpoint(
     run_id: UUID = ApiPath(..., description="Evaluation run UUID."),
+    _current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> EvaluationRunSummaryResponse:
     """Return aggregate Phase 6 methods or Phase 7 pipelines summary without per-question payloads."""
@@ -161,6 +169,7 @@ def get_evaluation_summary_endpoint(
     response_model=EvaluationQuestionListResponse,
     summary="Get paginated per-question evaluation results",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         404: {"model": ErrorResponse, "description": "Evaluation run not found."},
         503: {"model": ErrorResponse, "description": "Database unavailable while fetching per-question results."},
     },
@@ -185,6 +194,7 @@ def get_evaluation_questions_endpoint(
         default=None,
         description="Optional filter for answerable (true) vs unanswerable (false) questions.",
     ),
+    _current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> EvaluationQuestionListResponse:
     """Return paginated per-question results when stored, or a documented availability notice."""

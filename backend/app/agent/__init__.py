@@ -17,6 +17,7 @@ from app.agent.graph import (
     DEFAULT_ABSTENTION_ANSWER,
     build_agent_graph,
     create_agent_workflow,
+    create_benchmark_agent_workflow,
     default_abstain_node,
     route_after_grading,
     route_after_rewrite,
@@ -24,6 +25,7 @@ from app.agent.graph import (
 from app.agent.nodes import (
     AgentNodeError,
     accumulate_passages,
+    make_benchmark_retrieve_node,
     make_generate_node,
     make_grade_node,
     make_retrieve_node,
@@ -45,6 +47,7 @@ from app.agent.state import (
     DEFAULT_MAX_RETRIES,
     AgentState,
     EvidenceGrade,
+    create_benchmark_initial_state,
     create_initial_state,
 )
 
@@ -70,10 +73,13 @@ __all__ = [
     "build_agent_graph",
     "check_subtopic_coverage",
     "create_agent_workflow",
+    "create_benchmark_agent_workflow",
+    "create_benchmark_initial_state",
     "create_initial_state",
     "default_abstain_node",
     "extract_current_question",
     "extract_question_subtopics",
+    "make_benchmark_retrieve_node",
     "make_generate_node",
     "make_grade_node",
     "make_retrieve_node",

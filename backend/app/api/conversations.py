@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from uuid import UUID
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Path as ApiPath, Query, status
@@ -11,8 +12,8 @@ from app.agent.grader import BaseEvidenceGrader
 from app.agent.rewriter import BaseQueryRewriter
 from app.api.dependencies import (
     get_citation_verifier,
+    get_current_user,
     get_evidence_grader,
-    get_guest_user,
     get_llm,
     get_query_rewriter,
     get_retrieval_dispatcher,
@@ -53,6 +54,8 @@ from app.services.conversations import (
     list_conversations,
 )
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter(prefix="/conversations", tags=["conversations"])
 
 
@@ -74,15 +77,16 @@ def _to_message_response(item: dict) -> MessageResponse:
     status_code=status.HTTP_201_CREATED,
     summary="Create a new conversation",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         503: {"model": ErrorResponse, "description": "Database unavailable while creating conversation."},
     },
 )
 def create_conversation_endpoint(
     payload: ConversationCreateRequest | None = Body(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_guest_user),
+    current_user: User = Depends(get_current_user),
 ) -> ConversationResponse:
-    """Create a conversation owned by the active user (guest user until auth is added)."""
+    """Create a conversation owned by the authenticated user."""
     title = payload.title if payload is not None else None
     try:
         record = create_conversation(db, user_id=current_user.id, title=title)
@@ -99,6 +103,7 @@ def create_conversation_endpoint(
     response_model=ConversationListResponse,
     summary="List conversations for the active user",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         503: {"model": ErrorResponse, "description": "Database unavailable while listing conversations."},
     },
 )
@@ -106,7 +111,7 @@ def list_conversations_endpoint(
     limit: int = Query(default=20, ge=1, le=100, description="Page size (1–100)."),
     offset: int = Query(default=0, ge=0, description="Number of conversations to skip."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_guest_user),
+    current_user: User = Depends(get_current_user),
 ) -> ConversationListResponse:
     """Return paginated conversations ordered by most recently updated."""
     try:
@@ -134,6 +139,7 @@ def list_conversations_endpoint(
     response_model=ConversationResponse,
     summary="Retrieve details for a single conversation",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         404: {"model": ErrorResponse, "description": "Conversation not found or not owned by active user."},
         503: {"model": ErrorResponse, "description": "Database unavailable while fetching conversation."},
     },
@@ -141,7 +147,7 @@ def list_conversations_endpoint(
 def get_conversation_endpoint(
     conversation_id: UUID = ApiPath(..., description="Conversation UUID."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_guest_user),
+    current_user: User = Depends(get_current_user),
 ) -> ConversationResponse:
     """Return metadata and message count for a conversation owned by the active user."""
     try:
@@ -168,6 +174,7 @@ def get_conversation_endpoint(
     response_model=ConversationDeleteResponse,
     summary="Delete a conversation and cascade its messages and citations",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         404: {"model": ErrorResponse, "description": "Conversation not found or not owned by active user."},
         503: {"model": ErrorResponse, "description": "Database unavailable while deleting conversation."},
     },
@@ -175,7 +182,7 @@ def get_conversation_endpoint(
 def delete_conversation_endpoint(
     conversation_id: UUID = ApiPath(..., description="Conversation UUID."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_guest_user),
+    current_user: User = Depends(get_current_user),
 ) -> ConversationDeleteResponse:
     """Delete an owned conversation cleanly."""
     try:
@@ -202,6 +209,7 @@ def delete_conversation_endpoint(
     response_model=MessageListResponse,
     summary="Retrieve chronological message history for a conversation",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         404: {"model": ErrorResponse, "description": "Conversation not found or not owned by active user."},
         503: {"model": ErrorResponse, "description": "Database unavailable while listing messages."},
     },
@@ -211,7 +219,7 @@ def list_messages_endpoint(
     limit: int = Query(default=50, ge=1, le=200, description="Page size (1–200)."),
     offset: int = Query(default=0, ge=0, description="Number of messages to skip."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_guest_user),
+    current_user: User = Depends(get_current_user),
 ) -> MessageListResponse:
     """Return ordered messages and persisted citations for an owned conversation."""
     try:
@@ -247,6 +255,7 @@ def list_messages_endpoint(
     response_model=MessageResponse,
     summary="Retrieve a specific message belonging to a conversation",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         404: {"model": ErrorResponse, "description": "Conversation or message not found."},
         503: {"model": ErrorResponse, "description": "Database unavailable while fetching message."},
     },
@@ -255,7 +264,7 @@ def get_message_endpoint(
     conversation_id: UUID = ApiPath(..., description="Conversation UUID."),
     message_id: UUID = ApiPath(..., description="Message UUID."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_guest_user),
+    current_user: User = Depends(get_current_user),
 ) -> MessageResponse:
     """Fetch a single message strictly verifying both conversation and user ownership."""
     try:
@@ -284,6 +293,7 @@ def get_message_endpoint(
     status_code=status.HTTP_201_CREATED,
     summary="Submit a user message and generate a citation-verified agent reply",
     responses={
+        401: {"model": ErrorResponse, "description": "Authentication required."},
         404: {"model": ErrorResponse, "description": "Conversation not found or not owned by active user."},
         502: {"model": ErrorResponse, "description": "Upstream LLM failure or strict citation verification failure."},
         503: {"model": ErrorResponse, "description": "Retrieval, LLM rate limit/config, or database unavailable."},
@@ -293,7 +303,7 @@ def create_message_endpoint(
     payload: MessageCreateRequest,
     conversation_id: UUID = ApiPath(..., description="Conversation UUID."),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_guest_user),
+    current_user: User = Depends(get_current_user),
     dispatcher: RetrievalDispatcher = Depends(get_retrieval_dispatcher),
     grader: BaseEvidenceGrader = Depends(get_evidence_grader),
     rewriter: BaseQueryRewriter = Depends(get_query_rewriter),
@@ -330,11 +340,19 @@ def create_message_endpoint(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(exc),
         ) from exc
+    except ConversationDatabaseError as exc:
+        logger.exception(
+            "Database failure while handling message request for conversation '%s'.",
+            conversation_id,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Conversation database service is unavailable.",
+        ) from exc
     except (
         AgentConfigurationError,
         AgentRetrievalError,
         AgentProviderTemporaryError,
-        ConversationDatabaseError,
     ) as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

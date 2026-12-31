@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Sequence
 from typing import Any
 
@@ -10,6 +11,11 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.retrieval.bm25_index import BM25RetrievalError, BM25Retriever
 from app.retrieval.dense import DenseRetrievalError, DenseRetriever, RetrievedPassage
+from app.retrieval.tenant import (
+    MissingTenantContextError,
+    parse_tenant_user_id,
+    validate_qdrant_filter,
+)
 
 DEFAULT_CANDIDATE_K = 20
 DEFAULT_RRF_K = 60
@@ -147,24 +153,16 @@ class HybridRetriever:
         question: str,
         db_session: Session,
         *,
+        user_id: uuid.UUID | str | None = None,
         top_k: int | None = None,
         candidate_k: int | None = None,
         rrf_k: int | None = None,
         doc_id: str | None = None,
+        query_filter: Any | None = None,
     ) -> list[RetrievedPassage]:
-        """Retrieve and fuse top-k passages from BM25 and dense retrieval.
+        """Retrieve and fuse tenant-isolated passages from BM25 and dense retrieval."""
+        resolved_uid = parse_tenant_user_id(user_id)
 
-        Args:
-            question: Non-empty natural-language query string.
-            db_session: Active SQLAlchemy session for PostgreSQL chunk lookups.
-            top_k: Maximum fused passages to return (defaults to settings).
-            candidate_k: Candidate pool size requested from each retriever.
-            rrf_k: RRF constant ``k`` overriding the instance default.
-            doc_id: Optional document identifier filter forwarded to both retrievers.
-
-        Returns:
-            List of ``RetrievedPassage`` dictionaries ordered by descending RRF score.
-        """
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question must be a non-empty string.")
         normalized_question = question.strip()
@@ -190,12 +188,110 @@ class HybridRetriever:
                 )
             normalized_doc_id = doc_id.strip()
 
+        resolved_filter = validate_qdrant_filter(query_filter)
+
         try:
+            bm25_kwargs: dict[str, Any] = {
+                "user_id": resolved_uid,
+                "top_k": resolved_candidate_k,
+                "doc_id": normalized_doc_id,
+            }
+            if resolved_filter is not None:
+                bm25_kwargs["query_filter"] = resolved_filter
             bm25_results = self.bm25_retriever.retrieve(
+                normalized_question,
+                db_session=db_session,
+                **bm25_kwargs,
+            )
+        except MissingTenantContextError:
+            raise
+        except BM25RetrievalError as exc:
+            raise HybridRetrievalError(
+                f"BM25 retrieval failed during hybrid search: {exc}"
+            ) from exc
+        except Exception as exc:
+            raise HybridRetrievalError(
+                f"Unexpected BM25 retrieval failure during hybrid search: {exc}"
+            ) from exc
+
+        try:
+            dense_kwargs: dict[str, Any] = {
+                "user_id": resolved_uid,
+                "top_k": resolved_candidate_k,
+                "doc_id": normalized_doc_id,
+            }
+            if resolved_filter is not None:
+                dense_kwargs["query_filter"] = resolved_filter
+            dense_results = self.dense_retriever.retrieve(
+                normalized_question,
+                db_session=db_session,
+                **dense_kwargs,
+            )
+        except MissingTenantContextError:
+            raise
+        except DenseRetrievalError as exc:
+            raise HybridRetrievalError(
+                f"Dense retrieval failed during hybrid search: {exc}"
+            ) from exc
+        except Exception as exc:
+            raise HybridRetrievalError(
+                f"Unexpected dense retrieval failure during hybrid search: {exc}"
+            ) from exc
+
+        if not bm25_results and not dense_results:
+            return []
+
+        return reciprocal_rank_fusion(
+            [bm25_results, dense_results],
+            rrf_k=resolved_rrf_k,
+            top_k=resolved_top_k,
+        )
+
+    def retrieve_unrestricted_for_benchmark(
+        self,
+        question: str,
+        db_session: Session,
+        *,
+        top_k: int | None = None,
+        candidate_k: int | None = None,
+        rrf_k: int | None = None,
+        doc_id: str | None = None,
+        trusted_benchmark: bool = True,
+    ) -> list[RetrievedPassage]:
+        """Explicit internal benchmark hybrid retrieval without tenant filtering (CLI only)."""
+        if trusted_benchmark is not True:
+            raise MissingTenantContextError(
+                "retrieve_unrestricted_for_benchmark requires trusted_benchmark=True."
+            )
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("question must be a non-empty string.")
+        normalized_question = question.strip()
+
+        resolved_top_k = _validate_positive_int(
+            self.default_top_k if top_k is None else top_k, "top_k"
+        )
+        resolved_candidate_k = _validate_positive_int(
+            self.candidate_k if candidate_k is None else candidate_k, "candidate_k"
+        )
+        resolved_rrf_k = _validate_positive_int(
+            self.rrf_k if rrf_k is None else rrf_k, "rrf_k"
+        )
+
+        normalized_doc_id: str | None = None
+        if doc_id is not None:
+            if not isinstance(doc_id, str) or not doc_id.strip():
+                raise ValueError(
+                    "doc_id filter must be a non-empty string when provided."
+                )
+            normalized_doc_id = doc_id.strip()
+
+        try:
+            bm25_results = self.bm25_retriever.retrieve_unrestricted_for_benchmark(
                 normalized_question,
                 db_session=db_session,
                 top_k=resolved_candidate_k,
                 doc_id=normalized_doc_id,
+                trusted_benchmark=True,
             )
         except BM25RetrievalError as exc:
             raise HybridRetrievalError(
@@ -207,11 +303,12 @@ class HybridRetriever:
             ) from exc
 
         try:
-            dense_results = self.dense_retriever.retrieve(
+            dense_results = self.dense_retriever.retrieve_unrestricted_for_benchmark(
                 normalized_question,
                 db_session=db_session,
                 top_k=resolved_candidate_k,
                 doc_id=normalized_doc_id,
+                trusted_benchmark=True,
             )
         except DenseRetrievalError as exc:
             raise HybridRetrievalError(

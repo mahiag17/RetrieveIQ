@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 import sys
 import tempfile
 import unittest
@@ -20,8 +21,10 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.auth import create_access_token, hash_password  # noqa: E402
+from app.config import Settings, get_settings  # noqa: E402
 from app.db.base import Base  # noqa: E402
-from app.db.models import EvaluationRun  # noqa: E402
+from app.db.models import EvaluationRun, User  # noqa: E402
 from app.db.session import SessionLocal, check_database_connection, create_db_engine, get_db  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.services.evaluations import (  # noqa: E402
@@ -275,12 +278,34 @@ class TestEvaluationsAPI(unittest.TestCase):
             expire_on_commit=False,
             class_=Session,
         )
+        self.settings = Settings(
+            _env_file=None,
+            app_env="test",
+            jwt_secret_key=secrets.token_urlsafe(48),
+        )
+        with self.SessionFactory() as db:
+            self.user = User(
+                email="eval-reader@retrieveiq.local",
+                password_hash=hash_password("EvalPass123!"),
+                is_active=True,
+                role="user",
+                token_version=0,
+            )
+            db.add(self.user)
+            db.commit()
+            db.refresh(self.user)
+        token, _ = create_access_token(
+            user_id=self.user.id,
+            token_version=0,
+            settings=self.settings,
+        )
+        self.auth_headers = {"Authorization": f"Bearer {token}"}
 
     def tearDown(self) -> None:
         self.engine.dispose()
         self.tmp_dir.cleanup()
 
-    def _make_client(self) -> TestClient:
+    def _make_client(self, *, authenticated: bool = True) -> TestClient:
         app = create_app()
 
         def _override_db():
@@ -294,7 +319,8 @@ class TestEvaluationsAPI(unittest.TestCase):
                 db.close()
 
         app.dependency_overrides[get_db] = _override_db
-        return TestClient(app)
+        app.dependency_overrides[get_settings] = lambda: self.settings
+        return TestClient(app, headers=self.auth_headers if authenticated else {})
 
     def _seed_run(
         self,
@@ -675,9 +701,32 @@ class TestEvaluationsAPI(unittest.TestCase):
                 raise OperationalError("SELECT 1", {}, Exception("db unavailable"))
 
         app.dependency_overrides[get_db] = lambda: _FailingDB()
-        err_client = TestClient(app)
+        app.dependency_overrides[get_settings] = lambda: self.settings
+        err_client = TestClient(app, headers=self.auth_headers)
         self.assertEqual(err_client.get("/evaluations").status_code, 503)
         self.assertEqual(err_client.get(f"/evaluations/{run_id}").status_code, 503)
+
+    def test_all_evaluation_endpoints_require_authentication(self) -> None:
+        t0 = datetime(2026, 12, 24, 8, 0, tzinfo=timezone.utc)
+        run_id = self._seed_run(
+            run_name="auth_check",
+            status="completed",
+            metrics=_make_phase7_metrics(),
+            created_at=t0,
+        )
+        unauth_client = self._make_client(authenticated=False)
+        for path in (
+            "/evaluations",
+            f"/evaluations/{run_id}",
+            f"/evaluations/{run_id}/summary",
+            f"/evaluations/{run_id}/questions",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(unauth_client.get(path).status_code, 401)
+                self.assertEqual(
+                    unauth_client.get(path, headers={"Authorization": "Bearer invalid.jwt"}).status_code,
+                    401,
+                )
 
     def test_postgresql_jsonb_projection_and_summary_offline(self) -> None:
         """Verify PostgreSQL JSONB queries compile cleanly and match SQLite parity without live DB."""
@@ -814,7 +863,17 @@ class TestEvaluationsAPI(unittest.TestCase):
                 db.close()
 
         app.dependency_overrides[get_db] = _override_live_db
-        client = TestClient(app)
+        app.dependency_overrides[get_settings] = lambda: self.settings
+        with SessionLocal() as db:
+            live_user = db.execute(select(User).where(User.is_active.is_(True))).scalars().first()
+            if live_user is None:
+                self.skipTest("PostgreSQL reachable, but no active user exists for live auth check.")
+            live_token, _ = create_access_token(
+                user_id=live_user.id,
+                token_version=live_user.token_version,
+                settings=self.settings,
+            )
+        client = TestClient(app, headers={"Authorization": f"Bearer {live_token}"})
 
         list_resp = client.get("/evaluations?limit=20&offset=0")
         self.assertEqual(list_resp.status_code, 200)

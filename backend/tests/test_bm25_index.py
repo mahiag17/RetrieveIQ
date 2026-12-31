@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,8 @@ def _make_sqlite_factory() -> tuple[Any, sessionmaker[Session]]:
 def _seed_corpus(factory: sessionmaker[Session]) -> None:
     with factory() as session:
         d1 = Document(
+            user_id=None,
+            is_shared=True,
             doc_id="attention_is_all_you_need",
             title="Attention Is All You Need",
             filename="attention_is_all_you_need.pdf",
@@ -49,6 +52,8 @@ def _seed_corpus(factory: sessionmaker[Session]) -> None:
             status="completed",
         )
         d2 = Document(
+            user_id=None,
+            is_shared=True,
             doc_id="rag",
             title="Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks",
             filename="rag.pdf",
@@ -57,6 +62,8 @@ def _seed_corpus(factory: sessionmaker[Session]) -> None:
             status="completed",
         )
         d3 = Document(
+            user_id=None,
+            is_shared=True,
             doc_id="bm25_notes",
             title="Okapi BM25 Scoring Notes",
             filename="bm25_notes.pdf",
@@ -143,6 +150,7 @@ class TestTokenizeText(unittest.TestCase):
 class TestBM25Retriever(unittest.TestCase):
     def setUp(self) -> None:
         self.engine, self.factory = _make_sqlite_factory()
+        self.user_id = uuid.uuid4()
         _seed_corpus(self.factory)
 
     def tearDown(self) -> None:
@@ -153,14 +161,14 @@ class TestBM25Retriever(unittest.TestCase):
         self.assertFalse(retriever.is_built)
         self.assertEqual(retriever.corpus_size, 0)
 
-        count = retriever.build_index()
+        count = retriever.build_index(user_id=self.user_id)
         self.assertEqual(count, 5)
         self.assertTrue(retriever.is_built)
         self.assertEqual(retriever.corpus_size, 5)
 
     def test_retrieve_keyword_relevant_chunks_and_metadata(self) -> None:
         retriever = BM25Retriever(session_factory=self.factory)
-        results = retriever.retrieve("Maximum Inner Product Search")
+        results = retriever.retrieve("Maximum Inner Product Search", user_id=self.user_id)
 
         self.assertEqual(len(results), 2)
         hit = results[0]
@@ -181,6 +189,8 @@ class TestBM25Retriever(unittest.TestCase):
         try:
             with factory() as session:
                 doc = Document(
+                    user_id=None,
+                    is_shared=True,
                     doc_id="ranking_doc",
                     title="Ranking Test Paper",
                     filename="ranking.pdf",
@@ -218,7 +228,7 @@ class TestBM25Retriever(unittest.TestCase):
                 session.commit()
 
             retriever = BM25Retriever(session_factory=factory)
-            results = retriever.retrieve("ColBERT late interaction retrieval")
+            results = retriever.retrieve("ColBERT late interaction retrieval", user_id=self.user_id)
             self.assertEqual([r["chunk_id"] for r in results], ["rank_high", "rank_mid"])
             self.assertGreater(results[0]["score"], results[1]["score"])
         finally:
@@ -226,67 +236,76 @@ class TestBM25Retriever(unittest.TestCase):
 
     def test_top_k_limits_results(self) -> None:
         retriever = BM25Retriever(default_top_k=5, session_factory=self.factory)
-        all_hits = retriever.retrieve("retrieval passage wikipedia attention")
+        all_hits = retriever.retrieve("retrieval passage wikipedia attention", user_id=self.user_id)
         self.assertGreaterEqual(len(all_hits), 3)
 
-        limited = retriever.retrieve("retrieval passage wikipedia attention", top_k=2)
+        limited = retriever.retrieve("retrieval passage wikipedia attention", user_id=self.user_id, top_k=2)
         self.assertEqual(len(limited), 2)
         self.assertEqual([r["chunk_id"] for r in limited], [r["chunk_id"] for r in all_hits[:2]])
 
+        limited_one = retriever.retrieve("retrieval passage wikipedia attention", user_id=self.user_id, top_k=1)
+        self.assertEqual(len(limited_one), 1)
+        self.assertEqual(limited_one[0]["chunk_id"], all_hits[0]["chunk_id"])
+
+        default_one = BM25Retriever(default_top_k=1, session_factory=self.factory)
+        default_one_hits = default_one.retrieve("retrieval passage wikipedia attention", user_id=self.user_id)
+        self.assertEqual(len(default_one_hits), 1)
+        self.assertEqual(default_one_hits[0]["chunk_id"], all_hits[0]["chunk_id"])
+
     def test_doc_id_filtering(self) -> None:
         retriever = BM25Retriever(session_factory=self.factory)
-        results = retriever.retrieve("retrieval", doc_id="rag")
+        results = retriever.retrieve("retrieval", user_id=self.user_id, doc_id="rag")
         self.assertGreaterEqual(len(results), 1)
         self.assertTrue(all(r["doc_id"] == "rag" for r in results))
 
-        no_match = retriever.retrieve("attention", doc_id="nonexistent_doc")
+        no_match = retriever.retrieve("attention", user_id=self.user_id, doc_id="nonexistent_doc")
         self.assertEqual(no_match, [])
 
         with self.assertRaises(ValueError):
-            retriever.retrieve("attention", doc_id="   ")
+            retriever.retrieve("attention", user_id=self.user_id, doc_id="   ")
 
     def test_empty_or_non_tokenizable_query_handling(self) -> None:
         retriever = BM25Retriever(session_factory=self.factory)
         for bad_query in ("", "   ", None):
             with self.assertRaises(ValueError):
-                retriever.retrieve(bad_query)  # type: ignore[arg-type]
+                retriever.retrieve(bad_query, user_id=self.user_id)  # type: ignore[arg-type]
 
-        self.assertEqual(retriever.retrieve("??? --- !!!"), [])
+        self.assertEqual(retriever.retrieve("??? --- !!!", user_id=self.user_id), [])
 
     def test_empty_corpus_handling_and_rebuild_clears_stale_entries(self) -> None:
         eng, empty_factory = _make_sqlite_factory()
         try:
             retriever = BM25Retriever(session_factory=empty_factory)
-            self.assertEqual(retriever.build_index(), 0)
+            self.assertEqual(retriever.build_index(user_id=self.user_id), 0)
             self.assertTrue(retriever.is_built)
-            self.assertEqual(retriever.retrieve("Transformer"), [])
+            self.assertEqual(retriever.retrieve("Transformer", user_id=self.user_id), [])
         finally:
             eng.dispose()
 
         # Verify rebuild drops previously cached chunks if DB becomes empty.
         retriever = BM25Retriever(session_factory=self.factory)
-        self.assertEqual(retriever.build_index(), 5)
+        self.assertEqual(retriever.build_index(user_id=self.user_id), 5)
         with self.factory() as session:
             session.query(DocumentChunk).delete()
             session.commit()
 
-        self.assertEqual(retriever.rebuild(), 0)
+        self.assertEqual(retriever.rebuild(user_id=self.user_id), 0)
         self.assertEqual(retriever.corpus_size, 0)
-        self.assertEqual(retriever.retrieve("attention"), [])
+        self.assertEqual(retriever.retrieve("attention", user_id=self.user_id), [])
 
     def test_invalid_top_k_raises_value_error(self) -> None:
-        for invalid in (0, -3, True, "5"):
+        for invalid in (0, -3, True, False, 1.5, "5"):
             with self.assertRaises(ValueError):
                 BM25Retriever(default_top_k=invalid, session_factory=self.factory)  # type: ignore[arg-type]
 
         retriever = BM25Retriever(session_factory=self.factory)
-        for invalid in (0, -1, False, "2"):
+        for invalid in (0, -1, -5, False, True, 2.5, "2"):
             with self.assertRaises(ValueError):
-                retriever.retrieve("attention", top_k=invalid)  # type: ignore[arg-type]
+                retriever.retrieve("attention", user_id=self.user_id, top_k=invalid)  # type: ignore[arg-type]
 
     def test_auto_refresh_detects_newly_indexed_chunks(self) -> None:
         retriever = BM25Retriever(session_factory=self.factory)
-        self.assertEqual(retriever.retrieve("quantization"), [])
+        self.assertEqual(retriever.retrieve("quantization", user_id=self.user_id), [])
 
         with self.factory() as session:
             doc = session.query(Document).filter(Document.doc_id == "bm25_notes").one()
@@ -301,7 +320,7 @@ class TestBM25Retriever(unittest.TestCase):
             )
             session.commit()
 
-        refreshed_hits = retriever.retrieve("quantization")
+        refreshed_hits = retriever.retrieve("quantization", user_id=self.user_id)
         self.assertEqual(len(refreshed_hits), 1)
         self.assertEqual(refreshed_hits[0]["chunk_id"], "bm25_p2_c0002")
         self.assertEqual(refreshed_hits[0]["page"], 2)
@@ -320,9 +339,9 @@ class TestBM25Retriever(unittest.TestCase):
 
         retriever = BM25Retriever(session_factory=_FailingSession)  # type: ignore[arg-type]
         with self.assertRaises(BM25RetrievalError):
-            retriever.build_index()
+            retriever.build_index(user_id=self.user_id)
         with self.assertRaises(BM25RetrievalError):
-            retriever.retrieve("attention")
+            retriever.retrieve("attention", user_id=self.user_id)
 
 
 if __name__ == "__main__":

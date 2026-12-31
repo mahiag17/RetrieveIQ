@@ -20,9 +20,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.agent.grader import BaseEvidenceGrader, GeminiEvidenceGrader
-from app.agent.graph import create_agent_workflow
+from app.agent.graph import create_benchmark_agent_workflow
 from app.agent.rewriter import BaseQueryRewriter, GeminiQueryRewriter
-from app.agent.state import DEFAULT_MAX_RETRIES, create_initial_state
+from app.agent.state import DEFAULT_MAX_RETRIES, create_benchmark_initial_state
 from app.citations.verifier import CitationVerifier
 from app.db.models import Document, DocumentChunk, EvaluationRun
 from app.evaluation.metrics import (
@@ -1199,13 +1199,14 @@ class AgentComparisonEvaluator:
         try:
             t_r0 = self._timer()
             passages = list(
-                self.dispatcher.retrieve(
+                self.dispatcher.retrieve_unrestricted_for_benchmark(
                     method=RetrievalMethod.HYBRID_RERANK.value,
                     question=question,
                     db_session=db_session,
                     top_k=top_k,
                     candidate_k=candidate_k,
                     doc_id=None,
+                    trusted_benchmark=True,
                 )
             )
             stage_latencies["retrieve"] = [max(0.0, (self._timer() - t_r0) * 1000.0)]
@@ -1347,24 +1348,26 @@ class AgentComparisonEvaluator:
         tracked_grader = _TrackedGrader(self.grader, call_manager)
         tracked_rewriter = _TrackedRewriter(self.rewriter, call_manager)
 
-        graph = create_agent_workflow(
+        graph = create_benchmark_agent_workflow(
             dispatcher=self.dispatcher,
             grader=tracked_grader,
             rewriter=tracked_rewriter,
             llm=tracked_llm,
             verifier=self.verifier,
             timer=self._timer,
+            trusted_benchmark=True,
         )
 
         t_start = self._timer()
         try:
             final_state = graph.invoke(
-                create_initial_state(
+                create_benchmark_initial_state(
                     question,
                     retrieval_method=RetrievalMethod.HYBRID_RERANK.value,
                     top_k=top_k,
                     candidate_k=candidate_k,
                     max_retries=max_retries,
+                    trusted_benchmark=True,
                 ),
                 config={"configurable": {"db_session": db_session}},
             )
@@ -1540,13 +1543,14 @@ class AgentComparisonEvaluator:
 
         # Warm up hybrid_rerank retrieval outside steady-state query timings.
         t_w0 = self._timer()
-        self.dispatcher.retrieve(
+        self.dispatcher.retrieve_unrestricted_for_benchmark(
             method=RetrievalMethod.HYBRID_RERANK.value,
             question=warmup_query,
             db_session=db_session,
             top_k=resolved_top_k,
             candidate_k=resolved_candidate_k,
             doc_id=None,
+            trusted_benchmark=True,
         )
         warmup_ms = max(0.0, (self._timer() - t_w0) * 1000.0)
 

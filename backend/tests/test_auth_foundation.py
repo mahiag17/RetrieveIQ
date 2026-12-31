@@ -74,11 +74,25 @@ class TestUserAuthFoundationModel(unittest.TestCase):
                 self.assertEqual(user.documents, [])
                 self.assertEqual(user.conversations, [])
 
-                # Guest user resolution remains compatible with the new fields.
+                # Newly created guest user is hardened (inactive, role='guest', disabled hash).
                 guest = get_or_create_guest_user(session)
-                self.assertTrue(guest.is_active)
-                self.assertEqual(guest.role, "user")
+                self.assertFalse(guest.is_active)
+                self.assertEqual(guest.role, "guest")
+                self.assertEqual(guest.password_hash, "!disabled-guest-account!")
                 self.assertEqual(guest.token_version, 0)
+
+                # Pre-existing legacy active guest row is hardened in place without changing its UUID.
+                legacy_id = guest.id
+                guest.is_active = True
+                guest.role = "user"
+                session.commit()
+
+                hardened = get_or_create_guest_user(session)
+                self.assertEqual(hardened.id, legacy_id)
+                self.assertFalse(hardened.is_active)
+                self.assertEqual(hardened.role, "guest")
+                self.assertEqual(hardened.password_hash, "!disabled-guest-account!")
+                self.assertEqual(hardened.token_version, 1)
         finally:
             sqlite_engine.dispose()
 
@@ -139,6 +153,48 @@ class TestAuthSettingsValidation(unittest.TestCase):
                     app_env="development",
                     access_token_expire_minutes=bad_exp,  # type: ignore[arg-type]
                 )
+
+    def test_app_debug_defaults_and_non_dev_forcing_and_non_debug_500_hides_tracebacks(self) -> None:
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from app.main import create_app
+
+        default_settings = Settings(_env_file=None)
+        self.assertFalse(default_settings.app_debug)
+
+        dev_debug_on = Settings(_env_file=None, app_env="development", app_debug=True)
+        self.assertTrue(dev_debug_on.app_debug)
+
+        strong_secret = secrets.token_urlsafe(48)
+        for non_dev_env in ("production", "staging"):
+            forced_off = Settings(
+                _env_file=None,
+                app_env=non_dev_env,
+                app_debug=True,
+                jwt_secret_key=strong_secret,
+            )
+            self.assertFalse(forced_off.app_debug)
+
+        prod_settings = Settings(
+            _env_file=None,
+            app_env="production",
+            app_debug=True,
+            jwt_secret_key=strong_secret,
+        )
+        with patch("app.main.get_settings", return_value=prod_settings):
+            app = create_app()
+        self.assertFalse(app.debug)
+
+        @app.get("/_test_unhandled_boom")
+        def _boom() -> None:
+            raise RuntimeError("sensitive internal traceback token XYZ")
+
+        client = TestClient(app, raise_server_exceptions=False)
+        resp = client.get("/_test_unhandled_boom")
+        self.assertEqual(resp.status_code, 500)
+        self.assertEqual(resp.text, "Internal Server Error")
+        self.assertNotIn("sensitive internal traceback token XYZ", resp.text)
+        self.assertNotIn("Traceback", resp.text)
 
 
 class TestAuthDependenciesAvailability(unittest.TestCase):

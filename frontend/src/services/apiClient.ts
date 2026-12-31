@@ -1,3 +1,8 @@
+import {
+  getAccessToken,
+  getAuthEpoch,
+  notifyUnauthorized,
+} from "@/services/authTokenStore";
 import { API_BASE_URL } from "@/services/config";
 import type { ApiErrorPayload } from "@/types/document";
 
@@ -12,6 +17,8 @@ export interface ApiRequestOptions {
   headers?: Record<string, string>;
   signal?: AbortSignal;
   timeoutMs?: number;
+  skipAuth?: boolean;
+  skipSessionGuard?: boolean;
 }
 
 export class ApiClientError extends Error {
@@ -19,6 +26,7 @@ export class ApiClientError extends Error {
   readonly detail: string;
   readonly isNetworkError: boolean;
   readonly isTimeout: boolean;
+  readonly isStaleSession: boolean;
 
   constructor(
     message: string,
@@ -27,6 +35,7 @@ export class ApiClientError extends Error {
       detail?: string;
       isNetworkError?: boolean;
       isTimeout?: boolean;
+      isStaleSession?: boolean;
     } = {},
   ) {
     super(message);
@@ -35,6 +44,7 @@ export class ApiClientError extends Error {
     this.detail = options.detail ?? message;
     this.isNetworkError = Boolean(options.isNetworkError);
     this.isTimeout = Boolean(options.isTimeout);
+    this.isStaleSession = Boolean(options.isStaleSession);
   }
 }
 
@@ -62,6 +72,15 @@ function extractReadableError(
   status: number,
   statusText: string,
 ): string {
+  if (status === 503) {
+    return "Backend service is temporarily unavailable. Check database or storage health.";
+  }
+  if (status >= 500) {
+    return "An unexpected server error occurred. Please try again later.";
+  }
+  if (status === 413) {
+    return "Uploaded file exceeds the backend size limit.";
+  }
   if (payload && typeof payload === "object" && "detail" in payload) {
     const detail = (payload as ApiErrorPayload).detail;
     if (typeof detail === "string" && detail.trim()) {
@@ -82,13 +101,56 @@ function extractReadableError(
   if (typeof payload === "string" && payload.trim()) {
     return payload.trim();
   }
-  if (status === 413) {
-    return "Uploaded file exceeds the backend size limit.";
-  }
-  if (status === 503) {
-    return "Backend service is temporarily unavailable. Check database or storage health.";
-  }
   return statusText ? `Request failed (${status} ${statusText}).` : `Request failed (${status}).`;
+}
+
+async function parseResponseBody(
+  response: Response,
+  signal: AbortSignal,
+): Promise<unknown> {
+  const contentType = response.headers.get("content-type") || "";
+  const readRawBody = async (): Promise<unknown> => {
+    if (contentType.includes("application/json")) {
+      try {
+        return await response.json();
+      } catch (err) {
+        if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          throw err;
+        }
+        return null;
+      }
+    }
+    const text = await response.text();
+    if (!text) {
+      return null;
+    }
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text;
+    }
+  };
+
+  if (signal.aborted) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+
+  return new Promise<unknown>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException("The operation was aborted.", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    readRawBody().then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 export async function apiRequest<T>(
@@ -102,7 +164,12 @@ export async function apiRequest<T>(
     headers = {},
     signal,
     timeoutMs = DEFAULT_TIMEOUT_MS,
+    skipAuth = false,
+    skipSessionGuard = false,
   } = options;
+
+  const requestEpoch = getAuthEpoch();
+  const requestToken = skipAuth ? null : getAccessToken();
 
   const url = buildUrl(path, query);
   const timeoutController = new AbortController();
@@ -129,6 +196,13 @@ export async function apiRequest<T>(
   }
 
   const requestHeaders: Record<string, string> = { ...headers };
+  if (
+    requestToken &&
+    !("Authorization" in requestHeaders) &&
+    !("authorization" in requestHeaders)
+  ) {
+    requestHeaders["Authorization"] = `Bearer ${requestToken}`;
+  }
   let requestBody: BodyInit | undefined;
 
   if (body instanceof FormData) {
@@ -140,6 +214,7 @@ export async function apiRequest<T>(
   }
 
   let response: Response;
+  let parsedBody: unknown = null;
   try {
     response = await fetch(url, {
       method,
@@ -147,48 +222,50 @@ export async function apiRequest<T>(
       body: requestBody,
       signal: timeoutController.signal,
     });
-  } catch (err) {
-    window.clearTimeout(timeoutId);
-    signal?.removeEventListener("abort", onExternalAbort);
 
+    if (!skipSessionGuard && requestToken && getAuthEpoch() !== requestEpoch) {
+      throw new ApiClientError(
+        "Authentication session changed while request was in progress.",
+        { isStaleSession: true },
+      );
+    }
+
+    parsedBody = await parseResponseBody(response, timeoutController.signal);
+  } catch (err) {
+    if (err instanceof ApiClientError) {
+      throw err;
+    }
     if (timedOut) {
       throw new ApiClientError("Request timed out while waiting for the backend.", {
         isNetworkError: true,
         isTimeout: true,
       });
     }
-    if (err instanceof DOMException && err.name === "AbortError") {
+    if (
+      signal?.aborted ||
+      (err instanceof DOMException && err.name === "AbortError")
+    ) {
       throw new ApiClientError("Request was cancelled.");
     }
     throw new ApiClientError(
       "Unable to connect to the RetrieveIQ backend. Verify the server is running.",
       { isNetworkError: true },
     );
+  } finally {
+    window.clearTimeout(timeoutId);
+    signal?.removeEventListener("abort", onExternalAbort);
   }
 
-  window.clearTimeout(timeoutId);
-  signal?.removeEventListener("abort", onExternalAbort);
-
-  const contentType = response.headers.get("content-type") || "";
-  let parsedBody: unknown = null;
-  try {
-    if (contentType.includes("application/json")) {
-      parsedBody = await response.json();
-    } else {
-      const text = await response.text();
-      if (text) {
-        try {
-          parsedBody = JSON.parse(text);
-        } catch {
-          parsedBody = text;
-        }
-      }
-    }
-  } catch {
-    parsedBody = null;
+  if (!skipSessionGuard && requestToken && getAuthEpoch() !== requestEpoch) {
+    throw new ApiClientError("Authentication session changed while request was in progress.", {
+      isStaleSession: true,
+    });
   }
 
   if (!response.ok) {
+    if (response.status === 401 && !skipAuth) {
+      notifyUnauthorized(requestEpoch);
+    }
     const detail = extractReadableError(
       parsedBody,
       response.status,

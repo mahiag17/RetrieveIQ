@@ -18,6 +18,7 @@ import {
   getEvaluationStatusTone,
   shortenRunId,
 } from "@/lib/evaluationFormat";
+import { ApiClientError } from "@/services/apiClient";
 import { listEvaluations } from "@/services/evaluationService";
 import type {
   EvaluationListResponse,
@@ -103,7 +104,10 @@ export function EvaluationsPage() {
         }
       })
       .catch((error: unknown) => {
-        if (!controller.signal.aborted) {
+        if (
+          !controller.signal.aborted &&
+          !(error instanceof ApiClientError && error.isStaleSession)
+        ) {
           const message =
             error instanceof Error
               ? error.message

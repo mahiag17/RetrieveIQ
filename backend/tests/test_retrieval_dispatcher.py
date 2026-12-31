@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,7 @@ class _StubRetriever:
         question: str,
         db_session: Any = None,
         *,
+        user_id: Any = None,
         top_k: int | None = None,
         candidate_k: int | None = None,
         doc_id: str | None = None,
@@ -69,6 +71,7 @@ class _StubRetriever:
             {
                 "question": question,
                 "db_session": db_session,
+                "user_id": user_id,
                 "top_k": top_k,
                 "candidate_k": candidate_k,
                 "doc_id": doc_id,
@@ -137,6 +140,9 @@ class _SpyReranker:
 
 
 class TestRetrievalDispatcher(unittest.TestCase):
+    def setUp(self) -> None:
+        self.user_id = uuid.uuid4()
+
     def test_bm25_dense_hybrid_and_hybrid_rerank_dispatch(self) -> None:
         bm25_hit = _passage("b1", score=18.5, page=2)
         dense_hit = _passage("d1", score=0.87, page=4)
@@ -161,7 +167,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
 
         # 1. BM25
         bm25_res = dispatcher.retrieve(
-            "bm25", "  How does DPR retrieve passages?  ", db, top_k=3, doc_id=" dpr "
+            "bm25", "  How does DPR retrieve passages?  ", db, user_id=self.user_id, top_k=3, doc_id=" dpr "
         )
         self.assertEqual(bm25_res, [bm25_hit])
         self.assertEqual(
@@ -169,6 +175,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             {
                 "question": "How does DPR retrieve passages?",
                 "db_session": db,
+                "user_id": self.user_id,
                 "top_k": 3,
                 "candidate_k": None,
                 "doc_id": "dpr",
@@ -178,7 +185,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
 
         # 2. Dense (using Enum)
         dense_res = dispatcher.retrieve(
-            RetrievalMethod.DENSE, "How does DPR retrieve passages?", db, top_k=4, doc_id="dpr"
+            RetrievalMethod.DENSE, "How does DPR retrieve passages?", db, user_id=self.user_id, top_k=4, doc_id="dpr"
         )
         self.assertEqual(dense_res, [dense_hit])
         self.assertEqual(
@@ -186,6 +193,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             {
                 "question": "How does DPR retrieve passages?",
                 "db_session": db,
+                "user_id": self.user_id,
                 "top_k": 4,
                 "candidate_k": None,
                 "doc_id": "dpr",
@@ -195,7 +203,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
 
         # 3. Hybrid
         hybrid_res = dispatcher.retrieve(
-            "HYBRID", "How does DPR retrieve passages?", db, top_k=1, candidate_k=15, doc_id="dpr"
+            "HYBRID", "How does DPR retrieve passages?", db, user_id=self.user_id, top_k=1, candidate_k=15, doc_id="dpr"
         )
         self.assertEqual(hybrid_res, [hybrid_c1])
         self.assertEqual(
@@ -203,6 +211,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             {
                 "question": "How does DPR retrieve passages?",
                 "db_session": db,
+                "user_id": self.user_id,
                 "top_k": 1,
                 "candidate_k": 15,
                 "doc_id": "dpr",
@@ -215,6 +224,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             "hybrid_rerank",
             "How does DPR retrieve passages?",
             db,
+            user_id=self.user_id,
             top_k=1,
             candidate_k=20,
             doc_id="dpr",
@@ -248,6 +258,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             method="hybrid_rerank",
             question="DPR architecture",
             db_session=object(),
+            user_id=self.user_id,
             top_k=5,
             candidate_k=20,
         )
@@ -266,6 +277,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             method="hybrid_rerank",
             question="DPR architecture",
             db_session=object(),
+            user_id=self.user_id,
             top_k=12,
             candidate_k=5,
         )
@@ -290,8 +302,8 @@ class TestRetrievalDispatcher(unittest.TestCase):
         self.assertIs(injected.hybrid_retriever.dense_retriever, dense_stub)
 
         db = object()
-        injected.retrieve("hybrid", "q1", db, top_k=2)
-        injected.retrieve("hybrid", "q2", db, top_k=2)
+        injected.retrieve("hybrid", "q1", db, user_id=self.user_id, top_k=2)
+        injected.retrieve("hybrid", "q2", db, user_id=self.user_id, top_k=2)
         self.assertEqual(len(bm25_stub.calls), 2)
         self.assertEqual(len(dense_stub.calls), 2)
 
@@ -316,7 +328,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
         db = object()
 
         for method in ("bm25", "dense", "hybrid", "hybrid_rerank"):
-            self.assertEqual(dispatcher.retrieve(method, "unknown concept", db), [])
+            self.assertEqual(dispatcher.retrieve(method, "unknown concept", db, user_id=self.user_id), [])
 
         self.assertEqual(load_calls, 0)
         self.assertFalse(reranker.is_loaded)
@@ -350,6 +362,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             method="hybrid_rerank",
             question="How do DPR encoders work?",
             db_session=object(),
+            user_id=self.user_id,
             top_k=2,
             candidate_k=10,
         )
@@ -378,11 +391,11 @@ class TestRetrievalDispatcher(unittest.TestCase):
 
         for bad_method in ("", "   ", "semantic", "rerank_only", None, 123):
             with self.assertRaises(UnknownRetrievalMethodError):
-                dispatcher.retrieve(bad_method, "question", db)  # type: ignore[arg-type]
+                dispatcher.retrieve(bad_method, "question", db, user_id=self.user_id)  # type: ignore[arg-type]
 
         for bad_q in ("", "   ", None):
             with self.assertRaises(ValueError):
-                dispatcher.retrieve("bm25", bad_q, db)  # type: ignore[arg-type]
+                dispatcher.retrieve("bm25", bad_q, db, user_id=self.user_id)  # type: ignore[arg-type]
 
         for bad_k in (0, -2, True, "5"):
             with self.assertRaises(ValueError):
@@ -396,12 +409,12 @@ class TestRetrievalDispatcher(unittest.TestCase):
                     default_candidate_k=bad_k,  # type: ignore[arg-type]
                 )
             with self.assertRaises(ValueError):
-                dispatcher.retrieve("bm25", "q", db, top_k=bad_k)  # type: ignore[arg-type]
+                dispatcher.retrieve("bm25", "q", db, user_id=self.user_id, top_k=bad_k)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
-                dispatcher.retrieve("hybrid_rerank", "q", db, candidate_k=bad_k)  # type: ignore[arg-type]
+                dispatcher.retrieve("hybrid_rerank", "q", db, user_id=self.user_id, candidate_k=bad_k)  # type: ignore[arg-type]
 
         with self.assertRaises(ValueError):
-            dispatcher.retrieve("dense", "q", db, doc_id="   ")
+            dispatcher.retrieve("dense", "q", db, user_id=self.user_id, doc_id="   ")
 
     def test_component_failures_surface_as_dispatcher_error(self) -> None:
         db = object()
@@ -413,7 +426,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             reranker=_SpyReranker(),
         )
         with self.assertRaises(RetrievalDispatcherError):
-            d_bm25_fail.retrieve("bm25", "q", db)
+            d_bm25_fail.retrieve("bm25", "q", db, user_id=self.user_id)
 
         d_dense_fail = RetrievalDispatcher(
             bm25_retriever=_StubRetriever([]),
@@ -422,7 +435,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             reranker=_SpyReranker(),
         )
         with self.assertRaises(RetrievalDispatcherError):
-            d_dense_fail.retrieve("dense", "q", db)
+            d_dense_fail.retrieve("dense", "q", db, user_id=self.user_id)
 
         d_hybrid_fail = RetrievalDispatcher(
             bm25_retriever=_StubRetriever([]),
@@ -431,9 +444,9 @@ class TestRetrievalDispatcher(unittest.TestCase):
             reranker=_SpyReranker(),
         )
         with self.assertRaises(RetrievalDispatcherError):
-            d_hybrid_fail.retrieve("hybrid", "q", db)
+            d_hybrid_fail.retrieve("hybrid", "q", db, user_id=self.user_id)
         with self.assertRaises(RetrievalDispatcherError):
-            d_hybrid_fail.retrieve("hybrid_rerank", "q", db)
+            d_hybrid_fail.retrieve("hybrid_rerank", "q", db, user_id=self.user_id)
 
         d_rerank_fail = RetrievalDispatcher(
             bm25_retriever=_StubRetriever([]),
@@ -442,7 +455,7 @@ class TestRetrievalDispatcher(unittest.TestCase):
             reranker=_SpyReranker(error=RerankingError("cross-encoder failed")),
         )
         with self.assertRaises(RetrievalDispatcherError):
-            d_rerank_fail.retrieve("hybrid_rerank", "q", db)
+            d_rerank_fail.retrieve("hybrid_rerank", "q", db, user_id=self.user_id)
 
 
 if __name__ == "__main__":

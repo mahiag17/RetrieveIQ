@@ -1,11 +1,16 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppRoutes } from "@/App";
+import { AuthProvider } from "@/contexts/AuthContext";
+import * as authService from "@/services/authService";
+import { clearAccessToken } from "@/services/authTokenStore";
 import * as conversationService from "@/services/conversationService";
 import * as documentService from "@/services/documentService";
 import * as evaluationService from "@/services/evaluationService";
 import * as healthService from "@/services/healthService";
+import type { UserPublic } from "@/types/auth";
 import type { EvaluationSummary } from "@/types/evaluation";
 
 beforeAll(() => {
@@ -16,10 +21,33 @@ beforeAll(() => {
   };
 });
 
+const SAMPLE_USER: UserPublic = {
+  id: "user-alice-uuid",
+  email: "alice@retrieveiq.local",
+  is_active: true,
+  role: "user",
+  created_at: "2026-12-31T00:00:00Z",
+};
+
+function renderWithAuth(
+  initialEntries: string[],
+  options: { initialToken?: string | null } = {},
+) {
+  return render(
+    <AuthProvider initialToken={options.initialToken ?? null}>
+      <MemoryRouter initialEntries={initialEntries}>
+        <AppRoutes />
+      </MemoryRouter>
+    </AuthProvider>,
+  );
+}
+
 describe("AppRoutes", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
+    clearAccessToken();
     vi.spyOn(healthService, "checkHealth").mockResolvedValue({ status: "ok" });
+    vi.spyOn(authService, "fetchCurrentUser").mockResolvedValue(SAMPLE_USER);
     vi.spyOn(conversationService, "listConversations").mockResolvedValue({
       items: [],
       total: 0,
@@ -40,43 +68,89 @@ describe("AppRoutes", () => {
     });
   });
 
-  it("redirects / to the Research Assistant chat route", async () => {
-    render(
-      <MemoryRouter initialEntries={["/"]}>
-        <AppRoutes />
-      </MemoryRouter>,
-    );
-
-    expect(
-      await screen.findByText("Start a cited research conversation"),
-    ).toBeInTheDocument();
+  afterEach(() => {
+    clearAccessToken();
   });
 
-  it("renders the Documents upload page at /documents", async () => {
-    render(
-      <MemoryRouter initialEntries={["/documents"]}>
-        <AppRoutes />
-      </MemoryRouter>,
+  it("redirects unauthenticated users to /login without flashing protected routes", async () => {
+    renderWithAuth(["/documents"]);
+
+    expect(
+      await screen.findByRole("heading", { name: /sign in to retrieveiq/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Upload Research PDF")).not.toBeInTheDocument();
+  });
+
+  it("shows verification loading state while /auth/me initializes and does not flash protected content", async () => {
+    let resolveMe!: (user: UserPublic) => void;
+    vi.spyOn(authService, "fetchCurrentUser").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveMe = resolve;
+        }),
     );
+
+    renderWithAuth(["/documents"], { initialToken: "runtime-token" });
+
+    expect(await screen.findByText("Verifying session...")).toBeInTheDocument();
+    expect(screen.queryByText("Upload Research PDF")).not.toBeInTheDocument();
+
+    resolveMe(SAMPLE_USER);
 
     expect(
       await screen.findByText("Upload Research PDF"),
     ).toBeInTheDocument();
   });
 
-  it("renders Evaluations overview at /evaluations", async () => {
-    render(
-      <MemoryRouter initialEntries={["/evaluations"]}>
-        <AppRoutes />
-      </MemoryRouter>,
-    );
+  it("preserves originally requested route and returns there after login", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(authService, "loginUser").mockResolvedValue({
+      access_token: "fresh-alice-jwt",
+      token_type: "bearer",
+      expires_in: 1800,
+      user: SAMPLE_USER,
+    });
+
+    renderWithAuth(["/documents"]);
+
+    expect(
+      await screen.findByRole("heading", { name: /sign in to retrieveiq/i }),
+    ).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/email address/i), "alice@retrieveiq.local");
+    await user.type(screen.getByLabelText(/password/i), "StrongPass123!");
+    await user.click(screen.getByRole("button", { name: /^sign in$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText("Upload Research PDF")).toBeInTheDocument();
+    });
+  });
+
+  it("redirects / to the Research Assistant chat route when authenticated", async () => {
+    renderWithAuth(["/"], { initialToken: "runtime-token" });
+
+    expect(
+      await screen.findByText("Start a cited research conversation"),
+    ).toBeInTheDocument();
+  });
+
+  it("renders the Documents upload page at /documents when authenticated", async () => {
+    renderWithAuth(["/documents"], { initialToken: "runtime-token" });
+
+    expect(
+      await screen.findByText("Upload Research PDF"),
+    ).toBeInTheDocument();
+  });
+
+  it("renders Evaluations overview at /evaluations when authenticated", async () => {
+    renderWithAuth(["/evaluations"], { initialToken: "runtime-token" });
 
     expect(
       await screen.findByText("Evaluation Overview"),
     ).toBeInTheDocument();
   });
 
-  it("renders Evaluation detail route at /evaluations/:runId", async () => {
+  it("renders Evaluation detail route at /evaluations/:runId when authenticated", async () => {
     const summary: EvaluationSummary = {
       id: "e3fc848a-7be7-47c3-a09f-e985631a8386",
       run_name: "smoke_eval_route",
@@ -115,11 +189,7 @@ describe("AppRoutes", () => {
       offset: 0,
     });
 
-    render(
-      <MemoryRouter initialEntries={[`/evaluations/${summary.id}`]}>
-        <AppRoutes />
-      </MemoryRouter>,
-    );
+    renderWithAuth([`/evaluations/${summary.id}`], { initialToken: "runtime-token" });
 
     expect(
       await screen.findByRole(
@@ -130,12 +200,8 @@ describe("AppRoutes", () => {
     ).toBeInTheDocument();
   });
 
-  it("renders 404 NotFoundPage for unknown routes", async () => {
-    render(
-      <MemoryRouter initialEntries={["/unknown-route"]}>
-        <AppRoutes />
-      </MemoryRouter>,
-    );
+  it("renders 404 NotFoundPage for unknown routes when authenticated", async () => {
+    renderWithAuth(["/unknown-route"], { initialToken: "runtime-token" });
 
     expect(await screen.findByText("404 — Route not found")).toBeInTheDocument();
   });

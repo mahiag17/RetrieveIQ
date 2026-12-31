@@ -412,13 +412,14 @@ class EvaluationRunner:
         candidate_k: int,
     ) -> tuple[list[dict[str, Any]], float]:
         t0 = self._timer()
-        passages = self.dispatcher.retrieve(
+        passages = self.dispatcher.retrieve_unrestricted_for_benchmark(
             method=method.value,
             question=question,
             db_session=db_session,
             top_k=top_k,
             candidate_k=candidate_k,
             doc_id=None,  # Strict full-corpus evaluation: never leak gold doc_id.
+            trusted_benchmark=True,
         )
         elapsed_ms = max(0.0, (self._timer() - t0) * 1000.0)
         return list(passages), elapsed_ms

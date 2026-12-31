@@ -19,6 +19,7 @@ import {
   formatIntegerValue,
   getEvaluationStatusTone,
 } from "@/lib/evaluationFormat";
+import { ApiClientError } from "@/services/apiClient";
 import {
   getEvaluationDetail,
   getEvaluationSummary,
@@ -65,7 +66,10 @@ export function EvaluationDetailPage() {
         }
       })
       .catch((error: unknown) => {
-        if (!controller.signal.aborted) {
+        if (
+          !controller.signal.aborted &&
+          !(error instanceof ApiClientError && error.isStaleSession)
+        ) {
           const message =
             error instanceof Error
               ? error.message

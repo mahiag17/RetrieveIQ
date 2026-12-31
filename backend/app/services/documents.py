@@ -9,12 +9,13 @@ import shutil
 import tempfile
 import threading
 import traceback
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from fastapi import UploadFile
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -95,7 +96,11 @@ class DuplicateDocumentError(DocumentServiceError):
 
 
 class DocumentNotFoundError(DocumentServiceError):
-    """Raised when the requested doc_id does not exist."""
+    """Raised when the requested doc_id does not exist or is inaccessible."""
+
+
+class DocumentForbiddenError(DocumentServiceError):
+    """Raised when the authenticated user lacks permission for the operation."""
 
 
 class DocumentConflictError(DocumentServiceError):
@@ -104,6 +109,41 @@ class DocumentConflictError(DocumentServiceError):
 
 class DocumentBackendError(DocumentServiceError):
     """Raised when Qdrant or storage infrastructure fails during cleanup."""
+
+
+def _visibility_filter(user_id: uuid.UUID):
+    """SQLAlchemy filter matching documents owned by user_id or shared benchmarks."""
+    return or_(Document.user_id == user_id, Document.is_shared.is_(True))
+
+
+def _owner_where_clauses(
+    *,
+    doc_id: str,
+    expected_user_id: uuid.UUID,
+    expected_document_id: uuid.UUID,
+) -> tuple[Any, ...]:
+    """Return strict SQL predicates matching expected private owner document."""
+    return (
+        Document.id == expected_document_id,
+        Document.doc_id == doc_id,
+        Document.user_id == expected_user_id,
+        Document.is_shared.is_(False),
+    )
+
+
+def _matches_expected_owner(
+    document: Document | None,
+    *,
+    expected_user_id: uuid.UUID,
+    expected_document_id: uuid.UUID,
+) -> bool:
+    """Verify document exists, matches expected UUID/owner, and is private."""
+    return (
+        document is not None
+        and document.id == expected_document_id
+        and document.user_id == expected_user_id
+        and not document.is_shared
+    )
 
 
 def get_failure_reason(document: Document) -> str | None:
@@ -115,14 +155,52 @@ def _cleanup_failed_ingestion_artifacts(
     session: Session,
     *,
     doc_id: str,
+    expected_user_id: uuid.UUID,
+    expected_document_id: uuid.UUID,
     vector_store: QdrantVectorStore,
 ) -> list[str]:
-    """Remove partial PostgreSQL chunks and Qdrant vectors for a failed ingestion."""
+    """Remove partial PostgreSQL chunks and Qdrant vectors for a failed owner ingestion."""
     cleanup_warnings: list[str] = []
+    owner_clauses = _owner_where_clauses(
+        doc_id=doc_id,
+        expected_user_id=expected_user_id,
+        expected_document_id=expected_document_id,
+    )
+    ownership_verified = False
 
     try:
         session.rollback()
-        session.execute(delete(DocumentChunk).where(DocumentChunk.doc_id == doc_id))
+        session.expire_all()
+        locked_doc_id = session.execute(
+            select(Document.id)
+            .where(*owner_clauses)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if locked_doc_id is None:
+            session.rollback()
+            logger.warning(
+                "Skipping failed-ingestion cleanup for doc_id='%s': ownership or UUID mismatch.",
+                doc_id,
+            )
+            return cleanup_warnings
+
+        ownership_verified = True
+        owned_doc_subquery = select(Document.id).where(*owner_clauses)
+        session.execute(
+            delete(DocumentChunk).where(
+                DocumentChunk.document_id == expected_document_id,
+                DocumentChunk.doc_id == doc_id,
+                DocumentChunk.document_id.in_(owned_doc_subquery),
+            )
+        )
+        if session.execute(select(Document.id).where(*owner_clauses)).scalar_one_or_none() is None:
+            session.rollback()
+            logger.warning(
+                "Skipping failed-ingestion cleanup for doc_id='%s': concurrent ownership change.",
+                doc_id,
+            )
+            return cleanup_warnings
         session.commit()
     except Exception as chunk_exc:
         try:
@@ -133,27 +211,51 @@ def _cleanup_failed_ingestion_artifacts(
         logger.warning("Cleanup failure for doc_id='%s': %s", doc_id, warning)
         cleanup_warnings.append(warning)
 
-    try:
-        vector_store.delete_by_doc_id(doc_id)
-    except Exception as vec_exc:
-        warning = f"Qdrant vector cleanup failed: {vec_exc}"
-        logger.warning("Cleanup failure for doc_id='%s': %s", doc_id, warning)
-        cleanup_warnings.append(warning)
+    if ownership_verified:
+        try:
+            vector_store.delete_by_doc_id(doc_id)
+        except Exception as vec_exc:
+            warning = f"Qdrant vector cleanup failed: {vec_exc}"
+            logger.warning("Cleanup failure for doc_id='%s': %s", doc_id, warning)
+            cleanup_warnings.append(warning)
 
     return cleanup_warnings
 
 
-def _persist_document_failure(session: Session, doc_id: str, reason: str) -> None:
-    """Persist FAILED status and sanitized error_message if document still exists."""
+def _persist_document_failure(
+    session: Session,
+    doc_id: str,
+    reason: str,
+    *,
+    expected_user_id: uuid.UUID,
+    expected_document_id: uuid.UUID,
+) -> None:
+    """Atomically persist FAILED status and sanitized error_message for the verified owner doc."""
     try:
         session.rollback()
-        existing = session.execute(
-            select(Document).where(Document.doc_id == doc_id)
-        ).scalar_one_or_none()
-        if existing is not None:
-            existing.status = STATUS_FAILED
-            existing.error_message = _sanitize_error_message(reason)
-            session.commit()
+        session.expire_all()
+        result = session.execute(
+            update(Document)
+            .where(
+                *_owner_where_clauses(
+                    doc_id=doc_id,
+                    expected_user_id=expected_user_id,
+                    expected_document_id=expected_document_id,
+                )
+            )
+            .values(
+                status=STATUS_FAILED,
+                error_message=_sanitize_error_message(reason),
+            )
+        )
+        if result.rowcount != 1:
+            session.rollback()
+            logger.warning(
+                "Skipping failure persistence for doc_id='%s': ownership or UUID mismatch.",
+                doc_id,
+            )
+            return
+        session.commit()
     except Exception as exc:
         logger.error("Failed to persist failure status for doc_id='%s': %s", doc_id, exc)
         try:
@@ -182,11 +284,25 @@ def normalize_doc_id(raw_doc_id: str | None, filename: str) -> str:
     return slug
 
 
+def build_unique_upload_doc_id(raw_doc_id: str | None, filename: str) -> str:
+    """Derive a globally unique internal doc_id from a sanitized slug + random suffix."""
+    base_slug = normalize_doc_id(raw_doc_id, filename)
+    suffix = uuid.uuid4().hex[:8]
+    # Keep total length <= 128 chars (suffix + underscore = 9 chars).
+    prefix = base_slug[:119].rstrip("_-") or base_slug[:1]
+    candidate = f"{prefix}_{suffix}"
+    if not _DOC_ID_PATTERN.fullmatch(candidate):
+        raise DocumentValidationError("Could not build a valid unique doc_id for upload.")
+    return candidate
+
+
 def _sanitize_filename(raw_filename: str | None) -> str:
     if not isinstance(raw_filename, str) or not raw_filename.strip():
         raise DocumentValidationError("Uploaded file must include a filename.")
-    name = Path(raw_filename.strip()).name
-    if not name.lower().endswith(".pdf"):
+    # Split on both '/' and '\' so Windows-style paths are stripped on POSIX hosts too.
+    leaf = re.split(r"[\\/]", raw_filename.strip())[-1]
+    name = Path(leaf).name
+    if not name or name in {".", ".."} or not name.lower().endswith(".pdf"):
         raise DocumentValidationError("Only PDF files (.pdf) are supported.")
     return name
 
@@ -210,12 +326,16 @@ def prepare_and_create_pending_document(
     *,
     upload_file: UploadFile,
     db: Session,
+    user_id: uuid.UUID,
     upload_dir: Path,
     max_upload_size_bytes: int,
     doc_id: str | None = None,
     title: str | None = None,
 ) -> tuple[Document, Path]:
-    """Validate PDF bytes, store safely, create pending Document row, return (doc, path)."""
+    """Validate PDF bytes, store in per-user dir, create pending Document row."""
+    if not isinstance(user_id, uuid.UUID):
+        raise DocumentValidationError("Authenticated user_id must be a valid UUID.")
+
     safe_filename = _sanitize_filename(upload_file.filename)
     content_type = (upload_file.content_type or "").strip().lower()
     if content_type not in _ALLOWED_UPLOAD_CONTENT_TYPES:
@@ -223,7 +343,7 @@ def prepare_and_create_pending_document(
             f"Unsupported content type '{upload_file.content_type}'. Expected application/pdf."
         )
 
-    resolved_doc_id = normalize_doc_id(doc_id, safe_filename)
+    resolved_doc_id = build_unique_upload_doc_id(doc_id, safe_filename)
     resolved_title = (
         title.strip()
         if isinstance(title, str) and title.strip()
@@ -239,12 +359,16 @@ def prepare_and_create_pending_document(
         )
 
     upload_dir_resolved = upload_dir.resolve()
-    upload_dir_resolved.mkdir(parents=True, exist_ok=True)
-    target_path = (upload_dir_resolved / f"{resolved_doc_id}.pdf").resolve()
-    if target_path.parent != upload_dir_resolved:
-        raise DocumentValidationError("Resolved storage path escapes upload directory.")
+    user_upload_dir = (upload_dir_resolved / str(user_id)).resolve()
+    if user_upload_dir.parent != upload_dir_resolved or not user_upload_dir.is_relative_to(upload_dir_resolved):
+        raise DocumentValidationError("Resolved user upload directory escapes upload root.")
+    user_upload_dir.mkdir(parents=True, exist_ok=True)
 
-    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{resolved_doc_id}_", suffix=".pdf", dir=str(upload_dir_resolved))
+    target_path = (user_upload_dir / f"{resolved_doc_id}.pdf").resolve()
+    if target_path.parent != user_upload_dir:
+        raise DocumentValidationError("Resolved storage path escapes user upload directory.")
+
+    tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{resolved_doc_id}_", suffix=".pdf", dir=str(user_upload_dir))
     tmp_path = Path(tmp_name)
     try:
         total_bytes = 0
@@ -294,7 +418,8 @@ def prepare_and_create_pending_document(
         raise
 
     document = Document(
-        user_id=None,
+        user_id=user_id,
+        is_shared=False,
         doc_id=resolved_doc_id,
         title=resolved_title[:512],
         filename=safe_filename[:255],
@@ -339,16 +464,18 @@ def prepare_and_create_pending_document(
 def run_document_ingestion_task(
     *,
     doc_id: str,
+    expected_user_id: uuid.UUID,
+    expected_document_id: uuid.UUID,
     pdf_path: Path,
     title: str,
     session_factory: Callable[[], Session],
     embedder: EmbeddingGenerator,
     vector_store: QdrantVectorStore,
 ) -> None:
-    """Hardened background worker ingesting a PDF using an independent DB session.
+    """Hardened background worker ingesting a user-owned PDF using an independent DB session.
 
-    Note: Executed in FastAPI's single-process ``BackgroundTasks`` pool; tasks queued
-    in memory do not survive an unexpected process restart.
+    Verifies document UUID, owner user_id, and is_shared=False before processing,
+    cleaning up artifacts, or persisting errors.
     """
     if not _claim_active_ingestion(doc_id):
         logger.warning(
@@ -360,17 +487,39 @@ def run_document_ingestion_task(
     session: Session | None = None
     try:
         session = session_factory()
+        owner_clauses = _owner_where_clauses(
+            doc_id=doc_id,
+            expected_user_id=expected_user_id,
+            expected_document_id=expected_document_id,
+        )
         existing = session.execute(
-            select(Document).where(Document.doc_id == doc_id)
+            select(Document)
+            .where(Document.doc_id == doc_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
         if existing is None:
+            session.rollback()
             logger.info(
                 "Skipping background ingestion for doc_id='%s': document was deleted before execution.",
                 doc_id,
             )
             return
 
+        if not _matches_expected_owner(
+            existing,
+            expected_user_id=expected_user_id,
+            expected_document_id=expected_document_id,
+        ):
+            session.rollback()
+            logger.warning(
+                "Skipping background ingestion for doc_id='%s': ownership or sharing verification failed.",
+                doc_id,
+            )
+            return
+
         if existing.status not in (STATUS_PENDING, STATUS_FAILED):
+            session.rollback()
             logger.warning(
                 "Skipping background ingestion for doc_id='%s': status is already '%s'.",
                 doc_id,
@@ -378,9 +527,25 @@ def run_document_ingestion_task(
             )
             return
 
-        # Explicit lifecycle transition: pending/failed -> processing, clearing stale errors.
-        existing.status = STATUS_PROCESSING
-        existing.error_message = None
+        # Explicit lifecycle transition: pending/failed -> processing, clearing stale errors atomically.
+        start_result = session.execute(
+            update(Document)
+            .where(
+                *owner_clauses,
+                Document.status.in_((STATUS_PENDING, STATUS_FAILED)),
+            )
+            .values(
+                status=STATUS_PROCESSING,
+                error_message=None,
+            )
+        )
+        if start_result.rowcount != 1:
+            session.rollback()
+            logger.warning(
+                "Skipping background ingestion for doc_id='%s': concurrent ownership or status change.",
+                doc_id,
+            )
+            return
         session.commit()
 
         ingest_pdf(
@@ -390,16 +555,42 @@ def run_document_ingestion_task(
             embedder=embedder,
             vector_store=vector_store,
             title=title,
+            expected_user_id=expected_user_id,
+            expected_document_id=expected_document_id,
+            is_shared=False,
         )
 
-        # Refresh final state safely without resurrecting a concurrently deleted document.
-        completed_doc = session.execute(
-            select(Document).where(Document.doc_id == doc_id)
+        # Atomically re-verify ownership with row lock and finalize completed status/error_message.
+        session.expire_all()
+        locked_completed_id = session.execute(
+            select(Document.id)
+            .where(*owner_clauses)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         ).scalar_one_or_none()
-        if completed_doc is not None:
-            completed_doc.status = STATUS_COMPLETED
-            completed_doc.error_message = None
-            session.commit()
+        if locked_completed_id is None:
+            session.rollback()
+            logger.warning(
+                "Skipping final completion update for doc_id='%s': ownership or UUID mismatch.",
+                doc_id,
+            )
+            return
+        complete_result = session.execute(
+            update(Document)
+            .where(*owner_clauses)
+            .values(
+                status=STATUS_COMPLETED,
+                error_message=None,
+            )
+        )
+        if complete_result.rowcount != 1:
+            session.rollback()
+            logger.warning(
+                "Skipping final completion update for doc_id='%s': concurrent ownership change.",
+                doc_id,
+            )
+            return
+        session.commit()
     except IngestionError as exc:
         logger.error(
             "Background ingestion failed for doc_id='%s' at stage='%s': %s",
@@ -411,24 +602,40 @@ def run_document_ingestion_task(
         cleanup_warnings = _cleanup_failed_ingestion_artifacts(
             session,
             doc_id=doc_id,
+            expected_user_id=expected_user_id,
+            expected_document_id=expected_document_id,
             vector_store=vector_store,
         )
         full_reason = str(exc)
         if cleanup_warnings:
             full_reason = f"{full_reason} [cleanup warnings: {'; '.join(cleanup_warnings)}]"
-        _persist_document_failure(session, doc_id, full_reason)
+        _persist_document_failure(
+            session,
+            doc_id,
+            full_reason,
+            expected_user_id=expected_user_id,
+            expected_document_id=expected_document_id,
+        )
     except Exception as exc:
         logger.exception("Unexpected background ingestion failure for doc_id='%s': %s", doc_id, exc)
         if session is not None:
             cleanup_warnings = _cleanup_failed_ingestion_artifacts(
                 session,
                 doc_id=doc_id,
+                expected_user_id=expected_user_id,
+                expected_document_id=expected_document_id,
                 vector_store=vector_store,
             )
             full_reason = str(exc)
             if cleanup_warnings:
                 full_reason = f"{full_reason} [cleanup warnings: {'; '.join(cleanup_warnings)}]"
-            _persist_document_failure(session, doc_id, full_reason)
+            _persist_document_failure(
+                session,
+                doc_id,
+                full_reason,
+                expected_user_id=expected_user_id,
+                expected_document_id=expected_document_id,
+            )
     finally:
         if session is not None:
             try:
@@ -441,13 +648,15 @@ def run_document_ingestion_task(
 def list_documents(
     db: Session,
     *,
+    user_id: uuid.UUID,
     limit: int = 20,
     offset: int = 0,
     status_filter: str | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Return paginated document summaries with chunk counts and total count."""
+    """Return paginated accessible documents (owned or shared) with chunk counts and total."""
     try:
-        count_stmt = select(func.count(Document.id))
+        visibility = _visibility_filter(user_id)
+        count_stmt = select(func.count(Document.id)).where(visibility)
         if status_filter is not None:
             count_stmt = count_stmt.where(Document.status == status_filter)
         total = int(db.execute(count_stmt).scalar_one())
@@ -458,6 +667,7 @@ def list_documents(
                 func.count(DocumentChunk.chunk_id).label("chunk_count"),
             )
             .outerjoin(DocumentChunk, Document.id == DocumentChunk.document_id)
+            .where(visibility)
             .group_by(Document.id)
             .order_by(Document.created_at.desc(), Document.doc_id.asc())
             .limit(limit)
@@ -475,6 +685,7 @@ def list_documents(
                     "filename": doc.filename,
                     "page_count": doc.page_count,
                     "status": doc.status,
+                    "is_shared": bool(doc.is_shared),
                     "chunk_count": int(chunk_count or 0),
                     "created_at": doc.created_at,
                 }
@@ -484,8 +695,13 @@ def list_documents(
         raise DocumentBackendError("Failed to list documents from database.") from exc
 
 
-def get_document_with_chunk_count(db: Session, doc_id: str) -> tuple[Document, int]:
-    """Fetch a Document and its chunk count, raising DocumentNotFoundError if absent."""
+def get_document_with_chunk_count(
+    db: Session,
+    doc_id: str,
+    *,
+    user_id: uuid.UUID,
+) -> tuple[Document, int]:
+    """Fetch an accessible Document (owned or shared) and its chunk count."""
     try:
         row = db.execute(
             select(
@@ -493,7 +709,7 @@ def get_document_with_chunk_count(db: Session, doc_id: str) -> tuple[Document, i
                 func.count(DocumentChunk.chunk_id).label("chunk_count"),
             )
             .outerjoin(DocumentChunk, Document.id == DocumentChunk.document_id)
-            .where(Document.doc_id == doc_id)
+            .where(Document.doc_id == doc_id, _visibility_filter(user_id))
             .group_by(Document.id)
         ).one_or_none()
     except SQLAlchemyError as exc:
@@ -510,28 +726,99 @@ def delete_document_and_data(
     db: Session,
     *,
     doc_id: str,
+    user_id: uuid.UUID,
     vector_store: QdrantVectorStore,
     upload_dir: Path,
+    expected_document_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
-    """Coordinated deletion across Qdrant vectors, PostgreSQL rows, and uploaded file."""
-    doc, chunk_count = get_document_with_chunk_count(db, doc_id)
-    if doc.status == STATUS_PROCESSING:
+    """Coordinated deletion for a user-owned private document across Qdrant, DB, and disk."""
+    try:
+        if not db.in_transaction():
+            db.begin()
+        db.expire_all()
+        locked_doc = db.execute(
+            select(Document)
+            .where(Document.doc_id == doc_id, _visibility_filter(user_id))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+    except SQLAlchemyError as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        raise DocumentBackendError(
+            f"Failed to retrieve document '{doc_id}' from database."
+        ) from exc
+
+    if locked_doc is None:
+        db.rollback()
+        raise DocumentNotFoundError(f"Document '{doc_id}' was not found.")
+    if locked_doc.is_shared:
+        db.rollback()
+        raise DocumentForbiddenError(
+            f"Document '{doc_id}' is a shared benchmark document and cannot be deleted."
+        )
+    if locked_doc.user_id != user_id:
+        db.rollback()
+        raise DocumentNotFoundError(f"Document '{doc_id}' was not found.")
+    if expected_document_id is not None and locked_doc.id != expected_document_id:
+        db.rollback()
+        raise DocumentNotFoundError(f"Document '{doc_id}' was not found.")
+    if locked_doc.status == STATUS_PROCESSING:
+        db.rollback()
         raise DocumentConflictError(
             f"Document '{doc_id}' is currently processing and cannot be deleted yet."
         )
 
-    # 1. Remove Qdrant vectors first so failures leave PostgreSQL intact for safe retry.
+    target_document_id = locked_doc.id
+    stored_path = _resolve_stored_path(locked_doc.file_path)
+    owner_clauses = _owner_where_clauses(
+        doc_id=doc_id,
+        expected_user_id=user_id,
+        expected_document_id=target_document_id,
+    )
+
+    try:
+        chunk_count = int(
+            db.execute(
+                select(func.count(DocumentChunk.chunk_id)).where(
+                    DocumentChunk.document_id == target_document_id,
+                    DocumentChunk.doc_id == doc_id,
+                )
+            ).scalar_one()
+        )
+        delete_result = db.execute(
+            delete(Document).where(
+                *owner_clauses,
+                Document.status != STATUS_PROCESSING,
+            )
+        )
+        if delete_result.rowcount != 1:
+            db.rollback()
+            raise DocumentNotFoundError(f"Document '{doc_id}' was not found.")
+    except DocumentNotFoundError:
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise DocumentBackendError(
+            f"Failed to delete document '{doc_id}' from database."
+        ) from exc
+
+    # Remove Qdrant vectors while holding the DB lock (before commit) so ownership
+    # cannot flip concurrently and any Qdrant failure cleanly rolls back DB deletion.
     try:
         vector_store.delete_by_doc_id(doc_id)
     except VectorStoreError as exc:
+        db.rollback()
         raise DocumentBackendError(
             f"Failed to delete vectors for document '{doc_id}' from Qdrant."
         ) from exc
+    except Exception:
+        db.rollback()
+        raise
 
-    # 2. Delete PostgreSQL document (cascades to document_chunks).
-    stored_path = _resolve_stored_path(doc.file_path)
     try:
-        db.delete(doc)
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
@@ -539,15 +826,18 @@ def delete_document_and_data(
             f"Failed to delete document '{doc_id}' from database."
         ) from exc
 
-    # 3. Clean up uploaded PDF only inside upload_dir (preserve seeded benchmark PDFs).
+    # Clean up uploaded PDF only inside the owner's upload directory after commit succeeds.
     file_deleted = False
-    upload_root = upload_dir.resolve()
+    user_upload_root = (upload_dir.resolve() / str(user_id)).resolve()
     try:
-        is_managed_upload = stored_path.is_relative_to(upload_root)
+        is_owned_upload = (
+            user_upload_root.is_relative_to(upload_dir.resolve())
+            and stored_path.is_relative_to(user_upload_root)
+        )
     except ValueError:
-        is_managed_upload = False
+        is_owned_upload = False
 
-    if is_managed_upload and stored_path.is_file():
+    if is_owned_upload and stored_path.is_file():
         stored_path.unlink(missing_ok=True)
         file_deleted = True
 

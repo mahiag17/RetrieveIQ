@@ -101,6 +101,7 @@ class DocumentUploadResponse(BaseModel):
     filename: str
     page_count: int = Field(..., ge=1)
     status: str
+    is_shared: bool = False
     message: str
     created_at: datetime
 
@@ -115,6 +116,7 @@ class DocumentSummaryResponse(BaseModel):
     filename: str
     page_count: int = Field(..., ge=1)
     status: str
+    is_shared: bool = False
     chunk_count: int = Field(..., ge=0)
     created_at: datetime
 
@@ -134,9 +136,9 @@ class DocumentDetailResponse(BaseModel):
     doc_id: str
     title: str
     filename: str
-    file_path: str
     page_count: int = Field(..., ge=1)
     status: str
+    is_shared: bool = False
     chunk_count: int = Field(..., ge=0)
     error_message: str | None = None
     created_at: datetime
@@ -147,6 +149,7 @@ class DocumentStatusResponse(BaseModel):
 
     doc_id: str
     status: str
+    is_shared: bool = False
     page_count: int = Field(..., ge=1)
     chunk_count: int = Field(..., ge=0)
     error_message: str | None = None

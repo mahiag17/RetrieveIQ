@@ -5,11 +5,11 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, selectinload
 
@@ -23,10 +23,11 @@ from app.agent.state import (
     create_initial_state,
 )
 from app.citations.verifier import CitationVerificationError, CitationVerifier
-from app.db.models import Citation, Conversation, DocumentChunk, Message, User
+from app.db.models import Citation, Conversation, Document, DocumentChunk, Message, User
 from app.llm.base import BaseLLM, LLMConfigurationError, LLMError
 from app.retrieval.dense import RetrievedPassage
 from app.retrieval.dispatcher import RetrievalDispatcher, RetrievalDispatcherError, RetrievalMethod
+from app.retrieval.tenant import document_access_filter, parse_tenant_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -102,8 +103,12 @@ def _next_monotonic_message_timestamp(db: Session, conversation_id: uuid.UUID) -
         ).scalar_one_or_none()
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception(
+            "Database failure while computing message timestamp for conversation '%s'.",
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Failed to compute message timestamp for conversation '{conversation_id}': {exc}"
+            "Conversation database service is unavailable."
         ) from exc
     if latest is None:
         return now
@@ -113,22 +118,80 @@ def _next_monotonic_message_timestamp(db: Session, conversation_id: uuid.UUID) -
     return now
 
 
+def _harden_guest_user_record(db: Session, guest: User) -> User:
+    """Ensure a legacy guest User record is non-loginable and disabled in place."""
+    needs_update = (
+        bool(guest.is_active)
+        or guest.role != "guest"
+        or guest.password_hash != GUEST_USER_PASSWORD_HASH
+    )
+    if not needs_update:
+        return guest
+
+    result = db.execute(
+        update(User)
+        .where(
+            User.id == guest.id,
+            or_(
+                User.is_active.is_(True),
+                User.role != "guest",
+                User.password_hash != GUEST_USER_PASSWORD_HASH,
+            ),
+        )
+        .values(
+            is_active=False,
+            role="guest",
+            password_hash=GUEST_USER_PASSWORD_HASH,
+            token_version=func.coalesce(User.token_version, 0) + 1,
+        )
+    )
+    if (result.rowcount or 0) > 0:
+        db.commit()
+    else:
+        db.rollback()
+    db.refresh(guest)
+    return guest
+
+
+def harden_legacy_guest_user(
+    db: Session,
+    *,
+    email: str = GUEST_USER_EMAIL,
+) -> User | None:
+    """Harden an existing legacy guest User row in place without creating one."""
+    try:
+        existing = db.execute(
+            select(User).where(User.email == email)
+        ).scalar_one_or_none()
+        if existing is None:
+            return None
+        return _harden_guest_user_record(db, existing)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database failure while hardening legacy guest user record.")
+        raise ConversationDatabaseError(
+            "Conversation database service is unavailable."
+        ) from exc
+
+
 def get_or_create_guest_user(
     db: Session,
     *,
     email: str = GUEST_USER_EMAIL,
 ) -> User:
-    """Return the persistent guest User row, creating it safely on first use."""
+    """Return the disabled legacy guest User row, hardening existing records safely."""
     try:
         existing = db.execute(
             select(User).where(User.email == email)
         ).scalar_one_or_none()
         if existing is not None:
-            return existing
+            return _harden_guest_user_record(db, existing)
 
         guest = User(
             email=email,
             password_hash=GUEST_USER_PASSWORD_HASH,
+            is_active=False,
+            role="guest",
         )
         db.add(guest)
         db.commit()
@@ -141,16 +204,18 @@ def get_or_create_guest_user(
                 select(User).where(User.email == email)
             ).scalar_one_or_none()
         except SQLAlchemyError as exc:
+            logger.exception("Database failure while resolving guest user record after integrity conflict.")
             raise ConversationDatabaseError(
-                f"Failed to resolve guest user record: {exc}"
+                "Conversation database service is unavailable."
             ) from exc
         if existing_after_race is not None:
-            return existing_after_race
+            return _harden_guest_user_record(db, existing_after_race)
         raise
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception("Database failure while resolving guest user record.")
         raise ConversationDatabaseError(
-            f"Failed to resolve guest user record: {exc}"
+            "Conversation database service is unavailable."
         ) from exc
 
 
@@ -158,19 +223,24 @@ def _get_owned_conversation(
     db: Session,
     *,
     conversation_id: uuid.UUID,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | str,
 ) -> Conversation:
+    resolved_user_id = parse_tenant_user_id(user_id)
     try:
         convo = db.execute(
             select(Conversation).where(
                 Conversation.id == conversation_id,
-                Conversation.user_id == user_id,
+                Conversation.user_id == resolved_user_id,
             )
         ).scalar_one_or_none()
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception(
+            "Database failure while verifying ownership of conversation '%s'.",
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Failed to verify conversation '{conversation_id}': {exc}"
+            "Conversation database service is unavailable."
         ) from exc
     if convo is None:
         raise ConversationNotFoundError(
@@ -182,10 +252,11 @@ def _get_owned_conversation(
 def create_conversation(
     db: Session,
     *,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | str,
     title: str | None = None,
 ) -> dict[str, Any]:
     """Create and persist a new conversation owned by ``user_id``."""
+    resolved_user_id = parse_tenant_user_id(user_id)
     resolved_title = (
         title.strip()[:255]
         if isinstance(title, str) and title.strip()
@@ -193,7 +264,7 @@ def create_conversation(
     )
     now = datetime.now(timezone.utc)
     conversation = Conversation(
-        user_id=user_id,
+        user_id=resolved_user_id,
         title=resolved_title,
         created_at=now,
         updated_at=now,
@@ -204,8 +275,9 @@ def create_conversation(
         db.refresh(conversation)
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception("Database failure while creating conversation.")
         raise ConversationDatabaseError(
-            f"Failed to create conversation: {exc}"
+            "Conversation database service is unavailable."
         ) from exc
 
     return {
@@ -221,15 +293,18 @@ def create_conversation(
 def list_conversations(
     db: Session,
     *,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | str,
     limit: int = 20,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """Return paginated conversations owned by ``user_id`` with message counts."""
+    resolved_user_id = parse_tenant_user_id(user_id)
     try:
         total = int(
             db.execute(
-                select(func.count(Conversation.id)).where(Conversation.user_id == user_id)
+                select(func.count(Conversation.id)).where(
+                    Conversation.user_id == resolved_user_id
+                )
             ).scalar_one()
         )
 
@@ -239,7 +314,7 @@ def list_conversations(
                 func.count(Message.id).label("message_count"),
             )
             .outerjoin(Message, Conversation.id == Message.conversation_id)
-            .where(Conversation.user_id == user_id)
+            .where(Conversation.user_id == resolved_user_id)
             .group_by(Conversation.id)
             .order_by(
                 Conversation.updated_at.desc(),
@@ -250,8 +325,9 @@ def list_conversations(
             .offset(offset)
         ).all()
     except SQLAlchemyError as exc:
+        logger.exception("Database failure while listing conversations.")
         raise ConversationDatabaseError(
-            f"Failed to list conversations: {exc}"
+            "Conversation database service is unavailable."
         ) from exc
 
     items = [
@@ -272,9 +348,10 @@ def get_conversation_details(
     db: Session,
     *,
     conversation_id: uuid.UUID,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | str,
 ) -> dict[str, Any]:
     """Return single conversation metadata and message count scoped to ``user_id``."""
+    resolved_user_id = parse_tenant_user_id(user_id)
     try:
         row = db.execute(
             select(
@@ -284,13 +361,17 @@ def get_conversation_details(
             .outerjoin(Message, Conversation.id == Message.conversation_id)
             .where(
                 Conversation.id == conversation_id,
-                Conversation.user_id == user_id,
+                Conversation.user_id == resolved_user_id,
             )
             .group_by(Conversation.id)
         ).one_or_none()
     except SQLAlchemyError as exc:
+        logger.exception(
+            "Database failure while retrieving conversation '%s'.",
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Failed to retrieve conversation '{conversation_id}': {exc}"
+            "Conversation database service is unavailable."
         ) from exc
 
     if row is None:
@@ -313,13 +394,14 @@ def delete_conversation(
     db: Session,
     *,
     conversation_id: uuid.UUID,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | str,
 ) -> dict[str, Any]:
     """Delete an owned conversation and cascade messages and citations."""
+    resolved_user_id = parse_tenant_user_id(user_id)
     convo = _get_owned_conversation(
         db,
         conversation_id=conversation_id,
-        user_id=user_id,
+        user_id=resolved_user_id,
     )
     try:
         msg_count = int(
@@ -333,8 +415,12 @@ def delete_conversation(
         db.commit()
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception(
+            "Database failure while deleting conversation '%s'.",
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Failed to delete conversation '{conversation_id}': {exc}"
+            "Conversation database service is unavailable."
         ) from exc
 
     return {
@@ -344,7 +430,47 @@ def delete_conversation(
     }
 
 
-def _serialize_message(message: Message) -> dict[str, Any]:
+def _load_accessible_excerpts_by_chunk_id(
+    db: Session,
+    *,
+    chunk_ids: Sequence[str],
+    user_id: uuid.UUID | str,
+) -> dict[str, tuple[str, str]]:
+    """Load ``(document_title, excerpt)`` only for chunks accessible to ``user_id``."""
+    resolved_user_id = parse_tenant_user_id(user_id)
+    unique_chunk_ids = list(
+        dict.fromkeys(cid for cid in chunk_ids if isinstance(cid, str) and cid)
+    )
+    if not unique_chunk_ids:
+        return {}
+    try:
+        rows = db.execute(
+            select(DocumentChunk.chunk_id, Document.title, DocumentChunk.text)
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(
+                DocumentChunk.chunk_id.in_(unique_chunk_ids),
+                document_access_filter(resolved_user_id),
+            )
+        ).all()
+    except SQLAlchemyError as exc:
+        db.rollback()
+        logger.exception("Database failure while loading accessible citation excerpts.")
+        raise ConversationDatabaseError(
+            "Conversation database service is unavailable."
+        ) from exc
+    return {
+        str(chunk_id): (str(doc_title), str(chunk_text))
+        for chunk_id, doc_title, chunk_text in rows
+    }
+
+
+def _serialize_message(
+    message: Message,
+    *,
+    db: Session | None = None,
+    user_id: uuid.UUID | str | None = None,
+    accessible_excerpts: Mapping[str, tuple[str, str]] | None = None,
+) -> dict[str, Any]:
     ordered_citations = sorted(
         message.citations,
         key=lambda c: (
@@ -354,14 +480,32 @@ def _serialize_message(message: Message) -> dict[str, Any]:
             str(c.id),
         ),
     )
+    resolved_excerpts: Mapping[str, tuple[str, str]]
+    if accessible_excerpts is not None:
+        resolved_excerpts = accessible_excerpts
+    else:
+        resolved_user_id = parse_tenant_user_id(user_id)
+        if not ordered_citations:
+            resolved_excerpts = {}
+        else:
+            if db is None:
+                raise ValueError(
+                    "Database session is required to load tenant-scoped citation excerpts."
+                )
+            resolved_excerpts = _load_accessible_excerpts_by_chunk_id(
+                db,
+                chunk_ids=[cit.chunk_id for cit in ordered_citations],
+                user_id=resolved_user_id,
+            )
+
     citations_payload: list[dict[str, Any]] = []
     for cit in ordered_citations:
-        document_title = cit.doc_id
-        excerpt: str | None = None
-        if cit.chunk is not None:
-            excerpt = cit.chunk.text
-            if cit.chunk.document is not None:
-                document_title = cit.chunk.document.title
+        accessible = resolved_excerpts.get(cit.chunk_id)
+        if accessible is not None:
+            document_title, excerpt = accessible
+        else:
+            document_title = cit.doc_id
+            excerpt = None
         citations_payload.append(
             {
                 "id": cit.id,
@@ -390,13 +534,18 @@ def list_conversation_messages(
     db: Session,
     *,
     conversation_id: uuid.UUID,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | str,
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[dict[str, Any]], int]:
     """Return chronological paginated message history for an owned conversation."""
+    resolved_user_id = parse_tenant_user_id(user_id)
     try:
-        _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
+        _get_owned_conversation(
+            db,
+            conversation_id=conversation_id,
+            user_id=resolved_user_id,
+        )
 
         total = int(
             db.execute(
@@ -409,11 +558,7 @@ def list_conversation_messages(
         messages = (
             db.execute(
                 select(Message)
-                .options(
-                    selectinload(Message.citations)
-                    .selectinload(Citation.chunk)
-                    .selectinload(DocumentChunk.document)
-                )
+                .options(selectinload(Message.citations))
                 .where(Message.conversation_id == conversation_id)
                 .order_by(Message.created_at.asc(), Message.id.asc())
                 .limit(limit)
@@ -425,10 +570,22 @@ def list_conversation_messages(
     except ConversationNotFoundError:
         raise
     except SQLAlchemyError as exc:
+        logger.exception(
+            "Database failure while listing messages for conversation '%s'.",
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Failed to list messages for conversation '{conversation_id}': {exc}"
+            "Conversation database service is unavailable."
         ) from exc
-    return [_serialize_message(m) for m in messages], total
+    accessible_excerpts = _load_accessible_excerpts_by_chunk_id(
+        db,
+        chunk_ids=[cit.chunk_id for msg in messages for cit in msg.citations],
+        user_id=resolved_user_id,
+    )
+    return [
+        _serialize_message(m, accessible_excerpts=accessible_excerpts)
+        for m in messages
+    ], total
 
 
 def get_conversation_message(
@@ -436,20 +593,21 @@ def get_conversation_message(
     *,
     conversation_id: uuid.UUID,
     message_id: uuid.UUID,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | str,
 ) -> dict[str, Any]:
     """Fetch a single message strictly verifying both user and conversation ownership."""
+    resolved_user_id = parse_tenant_user_id(user_id)
     try:
-        _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
+        _get_owned_conversation(
+            db,
+            conversation_id=conversation_id,
+            user_id=resolved_user_id,
+        )
 
         message = (
             db.execute(
                 select(Message)
-                .options(
-                    selectinload(Message.citations)
-                    .selectinload(Citation.chunk)
-                    .selectinload(DocumentChunk.document)
-                )
+                .options(selectinload(Message.citations))
                 .where(
                     Message.id == message_id,
                     Message.conversation_id == conversation_id,
@@ -461,14 +619,19 @@ def get_conversation_message(
     except ConversationNotFoundError:
         raise
     except SQLAlchemyError as exc:
+        logger.exception(
+            "Database failure while retrieving message '%s' in conversation '%s'.",
+            message_id,
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Failed to retrieve message '{message_id}': {exc}"
+            "Conversation database service is unavailable."
         ) from exc
     if message is None:
         raise MessageNotFoundError(
             f"Message '{message_id}' was not found in conversation '{conversation_id}'."
         )
-    return _serialize_message(message)
+    return _serialize_message(message, db=db, user_id=resolved_user_id)
 
 
 def _normalize_client_message_id(value: str | None) -> str | None:
@@ -482,19 +645,19 @@ def _find_message_by_client_id(
     db: Session,
     *,
     conversation_id: uuid.UUID,
+    user_id: uuid.UUID | str,
     client_message_id: str,
 ) -> Message | None:
+    resolved_user_id = parse_tenant_user_id(user_id)
     try:
         return (
             db.execute(
                 select(Message)
-                .options(
-                    selectinload(Message.citations)
-                    .selectinload(Citation.chunk)
-                    .selectinload(DocumentChunk.document)
-                )
+                .join(Conversation, Message.conversation_id == Conversation.id)
+                .options(selectinload(Message.citations))
                 .where(
-                    Message.conversation_id == conversation_id,
+                    Conversation.id == conversation_id,
+                    Conversation.user_id == resolved_user_id,
                     Message.client_message_id == client_message_id,
                 )
             )
@@ -503,8 +666,12 @@ def _find_message_by_client_id(
         )
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception(
+            "Database failure while looking up message idempotency key for conversation '%s'.",
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Failed to look up message idempotency key for conversation '{conversation_id}': {exc}"
+            "Conversation database service is unavailable."
         ) from exc
 
 
@@ -512,12 +679,13 @@ def create_user_message(
     db: Session,
     *,
     conversation_id: uuid.UUID,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | str,
     role: str,
     content: str,
     client_message_id: str | None = None,
 ) -> dict[str, Any]:
     """Persist a validated user message without generating assistant responses."""
+    resolved_user_id = parse_tenant_user_id(user_id)
     normalized_role = role.strip().lower() if isinstance(role, str) else ""
     if normalized_role not in ALLOWED_MESSAGE_ROLES:
         raise InvalidMessageRoleError(
@@ -532,16 +700,17 @@ def create_user_message(
     convo = _get_owned_conversation(
         db,
         conversation_id=conversation_id,
-        user_id=user_id,
+        user_id=resolved_user_id,
     )
     if normalized_client_id is not None:
         existing = _find_message_by_client_id(
             db,
             conversation_id=conversation_id,
+            user_id=resolved_user_id,
             client_message_id=normalized_client_id,
         )
         if existing is not None:
-            return _serialize_message(existing)
+            return _serialize_message(existing, db=db, user_id=resolved_user_id)
 
     msg_ts = _next_monotonic_message_timestamp(db, conversation_id)
     message = Message(
@@ -562,17 +731,26 @@ def create_user_message(
             raced = _find_message_by_client_id(
                 db,
                 conversation_id=conversation_id,
+                user_id=resolved_user_id,
                 client_message_id=normalized_client_id,
             )
             if raced is not None:
-                return _serialize_message(raced)
+                return _serialize_message(raced, db=db, user_id=resolved_user_id)
+        logger.exception(
+            "Integrity failure while persisting message in conversation '%s'.",
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Integrity error while persisting message in conversation '{conversation_id}'."
+            "Conversation database service is unavailable."
         )
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception(
+            "Database failure while persisting message in conversation '%s'.",
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Failed to persist message in conversation '{conversation_id}': {exc}"
+            "Conversation database service is unavailable."
         ) from exc
 
     return {
@@ -713,7 +891,7 @@ def generate_conversation_turn(
     db: Session,
     *,
     conversation_id: uuid.UUID,
-    user_id: uuid.UUID,
+    user_id: uuid.UUID | str,
     role: str,
     content: str,
     dispatcher: RetrievalDispatcher | Any,
@@ -741,21 +919,22 @@ def generate_conversation_turn(
       writing any assistant message or citations (no partial assistant state).
     - Assistant message + verified citations are written in a single atomic transaction.
     """
+    resolved_user_id = parse_tenant_user_id(user_id)
     normalized_client_id = _normalize_client_message_id(client_message_id)
 
     # 1. Verify ownership and handle optional idempotent replay/retry BEFORE persisting.
-    _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
+    _get_owned_conversation(
+        db,
+        conversation_id=conversation_id,
+        user_id=resolved_user_id,
+    )
     existing_user_msg: Message | None = None
     if retry_message_id is not None:
         try:
             retry_target = (
                 db.execute(
                     select(Message)
-                    .options(
-                        selectinload(Message.citations)
-                        .selectinload(Citation.chunk)
-                        .selectinload(DocumentChunk.document)
-                    )
+                    .options(selectinload(Message.citations))
                     .where(
                         Message.id == retry_message_id,
                         Message.conversation_id == conversation_id,
@@ -766,8 +945,13 @@ def generate_conversation_turn(
             )
         except SQLAlchemyError as exc:
             db.rollback()
+            logger.exception(
+                "Database failure while loading retry target message '%s' in conversation '%s'.",
+                retry_message_id,
+                conversation_id,
+            )
             raise ConversationDatabaseError(
-                f"Failed to load retry target message '{retry_message_id}': {exc}"
+                "Conversation database service is unavailable."
             ) from exc
 
         if retry_target is None:
@@ -791,6 +975,7 @@ def generate_conversation_turn(
         existing_user_msg = _find_message_by_client_id(
             db,
             conversation_id=conversation_id,
+            user_id=resolved_user_id,
             client_message_id=normalized_client_id,
         )
 
@@ -799,11 +984,7 @@ def generate_conversation_turn(
             next_msg = (
                 db.execute(
                     select(Message)
-                    .options(
-                        selectinload(Message.citations)
-                        .selectinload(Citation.chunk)
-                        .selectinload(DocumentChunk.document)
-                    )
+                    .options(selectinload(Message.citations))
                     .where(
                         Message.conversation_id == conversation_id,
                         or_(
@@ -822,13 +1003,32 @@ def generate_conversation_turn(
             )
         except SQLAlchemyError as exc:
             db.rollback()
+            logger.exception(
+                "Database failure while checking prior turn completion for conversation '%s'.",
+                conversation_id,
+            )
             raise ConversationDatabaseError(
-                f"Failed to check prior turn completion for '{conversation_id}': {exc}"
+                "Conversation database service is unavailable."
             ) from exc
 
         if next_msg is not None and next_msg.role == "assistant":
-            existing_user_dict = _serialize_message(existing_user_msg)
-            existing_assistant_dict = _serialize_message(next_msg)
+            replay_excerpts = _load_accessible_excerpts_by_chunk_id(
+                db,
+                chunk_ids=[
+                    cit.chunk_id
+                    for msg in (existing_user_msg, next_msg)
+                    for cit in msg.citations
+                ],
+                user_id=resolved_user_id,
+            )
+            existing_user_dict = _serialize_message(
+                existing_user_msg,
+                accessible_excerpts=replay_excerpts,
+            )
+            existing_assistant_dict = _serialize_message(
+                next_msg,
+                accessible_excerpts=replay_excerpts,
+            )
             existing_cits = existing_assistant_dict["citations"]
             abstained = len(existing_cits) == 0 and (
                 "insufficient" in existing_assistant_dict["content"].lower()
@@ -867,12 +1067,20 @@ def generate_conversation_turn(
             )
         except SQLAlchemyError as exc:
             db.rollback()
+            logger.exception(
+                "Database failure while loading prior history for conversation '%s'.",
+                conversation_id,
+            )
             raise ConversationDatabaseError(
-                f"Failed to load prior history for '{conversation_id}': {exc}"
+                "Conversation database service is unavailable."
             ) from exc
 
         prior_chronological = list(reversed(prior_messages))
-        user_msg_dict = _serialize_message(existing_user_msg)
+        user_msg_dict = _serialize_message(
+            existing_user_msg,
+            db=db,
+            user_id=resolved_user_id,
+        )
         question_content = existing_user_msg.content
     else:
         try:
@@ -888,8 +1096,12 @@ def generate_conversation_turn(
             )
         except SQLAlchemyError as exc:
             db.rollback()
+            logger.exception(
+                "Database failure while loading prior history for conversation '%s'.",
+                conversation_id,
+            )
             raise ConversationDatabaseError(
-                f"Failed to load prior history for '{conversation_id}': {exc}"
+                "Conversation database service is unavailable."
             ) from exc
 
         prior_chronological = list(reversed(prior_messages))
@@ -898,7 +1110,7 @@ def generate_conversation_turn(
         user_msg_dict = create_user_message(
             db,
             conversation_id=conversation_id,
-            user_id=user_id,
+            user_id=resolved_user_id,
             role=role,
             content=content,
             client_message_id=normalized_client_id,
@@ -928,6 +1140,7 @@ def generate_conversation_turn(
         final_state = workflow.invoke(
             create_initial_state(
                 contextual_question,
+                user_id=resolved_user_id,
                 doc_id=doc_id,
                 retrieval_method=RetrievalMethod.HYBRID_RERANK.value,
                 top_k=resolved_top_k,
@@ -938,6 +1151,7 @@ def generate_conversation_turn(
                 "configurable": {
                     "db_session": db,
                     "conversation_id": str(conversation_id),
+                    "authenticated_user_id": str(resolved_user_id),
                 }
             },
         )
@@ -1014,7 +1228,11 @@ def generate_conversation_turn(
         )
 
     # 4. Atomically persist assistant message + verified citations.
-    convo = _get_owned_conversation(db, conversation_id=conversation_id, user_id=user_id)
+    convo = _get_owned_conversation(
+        db,
+        conversation_id=conversation_id,
+        user_id=resolved_user_id,
+    )
     assistant_ts = _next_monotonic_message_timestamp(db, conversation_id)
     assistant_msg = Message(
         conversation_id=convo.id,
@@ -1023,7 +1241,6 @@ def generate_conversation_turn(
         created_at=assistant_ts,
     )
     persisted_citations: list[Citation] = []
-    title_by_chunk = {item["chunk_id"]: item["document_title"] for item in validated_citations}
     try:
         db.add(assistant_msg)
         db.flush()
@@ -1045,39 +1262,40 @@ def generate_conversation_turn(
             db.refresh(cit_row)
     except SQLAlchemyError as exc:
         db.rollback()
+        logger.exception(
+            "Database failure while persisting assistant response and citations for conversation '%s'.",
+            conversation_id,
+        )
         raise ConversationDatabaseError(
-            f"Failed to persist assistant response and citations: {exc}"
+            "Conversation database service is unavailable."
         ) from exc
 
-    excerpt_by_chunk: dict[str, str] = {}
-    if validated_citations:
-        cit_chunk_ids = [item["chunk_id"] for item in validated_citations]
-        try:
-            chunk_rows = db.execute(
-                select(DocumentChunk.chunk_id, DocumentChunk.text).where(
-                    DocumentChunk.chunk_id.in_(cit_chunk_ids)
-                )
-            ).all()
-        except SQLAlchemyError as exc:
-            db.rollback()
-            raise ConversationDatabaseError(
-                f"Failed to load citation excerpts for '{conversation_id}': {exc}"
-            ) from exc
-        excerpt_by_chunk = {str(cid): str(txt) for cid, txt in chunk_rows}
+    accessible_excerpts = _load_accessible_excerpts_by_chunk_id(
+        db,
+        chunk_ids=[item["chunk_id"] for item in validated_citations],
+        user_id=resolved_user_id,
+    )
 
-    serialized_citations = [
-        {
-            "id": cit_row.id,
-            "citation_number": cit_row.citation_number,
-            "chunk_id": cit_row.chunk_id,
-            "doc_id": cit_row.doc_id,
-            "document_title": title_by_chunk.get(cit_row.chunk_id, cit_row.doc_id),
-            "page": int(cit_row.page),
-            "excerpt": excerpt_by_chunk.get(cit_row.chunk_id),
-            "created_at": cit_row.created_at,
-        }
-        for cit_row in persisted_citations
-    ]
+    serialized_citations: list[dict[str, Any]] = []
+    for cit_row in persisted_citations:
+        accessible = accessible_excerpts.get(cit_row.chunk_id)
+        if accessible is not None:
+            document_title, excerpt = accessible
+        else:
+            document_title = cit_row.doc_id
+            excerpt = None
+        serialized_citations.append(
+            {
+                "id": cit_row.id,
+                "citation_number": cit_row.citation_number,
+                "chunk_id": cit_row.chunk_id,
+                "doc_id": cit_row.doc_id,
+                "document_title": document_title,
+                "page": int(cit_row.page),
+                "excerpt": excerpt,
+                "created_at": cit_row.created_at,
+            }
+        )
     assistant_msg_dict = {
         "id": assistant_msg.id,
         "conversation_id": assistant_msg.conversation_id,

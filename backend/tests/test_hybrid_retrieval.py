@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -59,6 +60,7 @@ class _StubRetriever:
         question: str,
         db_session: Any = None,
         *,
+        user_id: Any = None,
         top_k: int | None = None,
         doc_id: str | None = None,
     ) -> list[RetrievedPassage]:
@@ -66,6 +68,7 @@ class _StubRetriever:
             {
                 "question": question,
                 "db_session": db_session,
+                "user_id": user_id,
                 "top_k": top_k,
                 "doc_id": doc_id,
             }
@@ -81,6 +84,9 @@ class _StubRetriever:
 
 
 class TestHybridRetrieval(unittest.TestCase):
+    def setUp(self) -> None:
+        self.user_id = uuid.uuid4()
+
     def test_rrf_score_calculation_and_ordering(self) -> None:
         # c_shared appears at rank 2 in both lists: 1/(60+2) + 1/(60+2) = 2/62 = 0.032258...
         # c_bm25_top appears only at rank 1 in BM25: 1/(60+1) = 0.016393...
@@ -93,7 +99,7 @@ class TestHybridRetrieval(unittest.TestCase):
         )
         hybrid = HybridRetriever(bm25_retriever=bm25, dense_retriever=dense)
 
-        results = hybrid.retrieve("scaled dot-product attention", db_session=object())
+        results = hybrid.retrieve("scaled dot-product attention", db_session=object(), user_id=self.user_id)
         self.assertEqual([r["chunk_id"] for r in results], ["c_shared", "c_bm25_top", "c_dense_top"])
         self.assertAlmostEqual(results[0]["score"], 1.0 / 62.0 + 1.0 / 62.0, places=10)
         self.assertAlmostEqual(results[1]["score"], 1.0 / 61.0, places=10)
@@ -104,7 +110,7 @@ class TestHybridRetrieval(unittest.TestCase):
         dense = _StubRetriever([_passage("c2"), _passage("c3")])
         hybrid = HybridRetriever(bm25_retriever=bm25, dense_retriever=dense, rrf_k=10)
 
-        results = hybrid.retrieve("attention", db_session=object(), rrf_k=20)
+        results = hybrid.retrieve("attention", db_session=object(), user_id=self.user_id, rrf_k=20)
         by_id = {r["chunk_id"]: r for r in results}
         self.assertAlmostEqual(by_id["c2"]["score"], 1.0 / 22.0 + 1.0 / 21.0, places=10)
         self.assertAlmostEqual(by_id["c1"]["score"], 1.0 / 21.0, places=10)
@@ -128,7 +134,7 @@ class TestHybridRetrieval(unittest.TestCase):
         dense = _StubRetriever([_passage("dense_unique", doc_id="lora", page=2)])
         hybrid = HybridRetriever(bm25_retriever=bm25, dense_retriever=dense)
 
-        results = hybrid.retrieve("query", db_session=object(), top_k=5)
+        results = hybrid.retrieve("query", db_session=object(), user_id=self.user_id, top_k=5)
         self.assertEqual({r["chunk_id"] for r in results}, {"bm25_unique", "dense_unique"})
 
     def test_empty_results_from_one_or_both_retrievers(self) -> None:
@@ -136,21 +142,21 @@ class TestHybridRetrieval(unittest.TestCase):
             bm25_retriever=_StubRetriever([]),
             dense_retriever=_StubRetriever([_passage("d1")]),
         )
-        res_dense = dense_only.retrieve("query", db_session=object())
+        res_dense = dense_only.retrieve("query", db_session=object(), user_id=self.user_id)
         self.assertEqual([r["chunk_id"] for r in res_dense], ["d1"])
 
         bm25_only = HybridRetriever(
             bm25_retriever=_StubRetriever([_passage("b1")]),
             dense_retriever=_StubRetriever([]),
         )
-        res_bm25 = bm25_only.retrieve("query", db_session=object())
+        res_bm25 = bm25_only.retrieve("query", db_session=object(), user_id=self.user_id)
         self.assertEqual([r["chunk_id"] for r in res_bm25], ["b1"])
 
         both_empty = HybridRetriever(
             bm25_retriever=_StubRetriever([]),
             dense_retriever=_StubRetriever([]),
         )
-        self.assertEqual(both_empty.retrieve("query", db_session=object()), [])
+        self.assertEqual(both_empty.retrieve("query", db_session=object(), user_id=self.user_id), [])
 
     def test_top_k_and_candidate_k_behavior(self) -> None:
         bm25 = _StubRetriever([_passage(f"b{i}") for i in range(1, 10)])
@@ -163,7 +169,7 @@ class TestHybridRetrieval(unittest.TestCase):
         )
 
         dummy_session = object()
-        results = hybrid.retrieve("multi-head attention", db_session=dummy_session, top_k=3)
+        results = hybrid.retrieve("multi-head attention", db_session=dummy_session, user_id=self.user_id, top_k=3)
         self.assertEqual(len(results), 3)
         self.assertEqual(bm25.calls[0]["top_k"], 15)
         self.assertEqual(dense.calls[0]["top_k"], 15)
@@ -171,6 +177,7 @@ class TestHybridRetrieval(unittest.TestCase):
         results_override = hybrid.retrieve(
             "multi-head attention",
             db_session=dummy_session,
+            user_id=self.user_id,
             candidate_k=25,
         )
         self.assertEqual(len(results_override), 4)
@@ -194,7 +201,7 @@ class TestHybridRetrieval(unittest.TestCase):
         self.assertEqual(hybrid.candidate_k, DEFAULT_CANDIDATE_K)
         self.assertEqual(hybrid.rrf_k, DEFAULT_RRF_K)
 
-        results = hybrid.retrieve("encoders", db_session=object(), doc_id=" dpr ")
+        results = hybrid.retrieve("encoders", db_session=object(), user_id=self.user_id, doc_id=" dpr ")
         self.assertEqual([r["chunk_id"] for r in results], ["dpr_c1"])
         self.assertEqual(bm25.calls[0]["doc_id"], "dpr")
         self.assertEqual(dense.calls[0]["doc_id"], "dpr")
@@ -228,7 +235,7 @@ class TestHybridRetrieval(unittest.TestCase):
             ]
         )
         hybrid = HybridRetriever(bm25_retriever=bm25, dense_retriever=dense)
-        results = hybrid.retrieve("Low-Rank Adaptation", db_session=object())
+        results = hybrid.retrieve("Low-Rank Adaptation", db_session=object(), user_id=self.user_id)
 
         self.assertEqual(len(results), 1)
         hit = results[0]
@@ -257,20 +264,20 @@ class TestHybridRetrieval(unittest.TestCase):
         hybrid = HybridRetriever(bm25, dense)
         for bad_query in ("", "   ", None):
             with self.assertRaises(ValueError):
-                hybrid.retrieve(bad_query, db_session=object())  # type: ignore[arg-type]
+                hybrid.retrieve(bad_query, db_session=object(), user_id=self.user_id)  # type: ignore[arg-type]
 
         for bad in (0, -1, False, "3"):
             with self.assertRaises(ValueError):
-                hybrid.retrieve("valid", db_session=object(), top_k=bad)  # type: ignore[arg-type]
+                hybrid.retrieve("valid", db_session=object(), user_id=self.user_id, top_k=bad)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
-                hybrid.retrieve("valid", db_session=object(), candidate_k=bad)  # type: ignore[arg-type]
+                hybrid.retrieve("valid", db_session=object(), user_id=self.user_id, candidate_k=bad)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
-                hybrid.retrieve("valid", db_session=object(), rrf_k=bad)  # type: ignore[arg-type]
+                hybrid.retrieve("valid", db_session=object(), user_id=self.user_id, rrf_k=bad)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
                 reciprocal_rank_fusion([], rrf_k=bad)  # type: ignore[arg-type]
 
         with self.assertRaises(ValueError):
-            hybrid.retrieve("valid", db_session=object(), doc_id="   ")
+            hybrid.retrieve("valid", db_session=object(), user_id=self.user_id, doc_id="   ")
 
     def test_retriever_failures_raise_hybrid_retrieval_error(self) -> None:
         bm25_failing = HybridRetriever(
@@ -278,14 +285,14 @@ class TestHybridRetrieval(unittest.TestCase):
             dense_retriever=_StubRetriever([_passage("d1")]),
         )
         with self.assertRaises(HybridRetrievalError):
-            bm25_failing.retrieve("attention", db_session=object())
+            bm25_failing.retrieve("attention", db_session=object(), user_id=self.user_id)
 
         dense_failing = HybridRetriever(
             bm25_retriever=_StubRetriever([_passage("b1")]),
             dense_retriever=_StubRetriever(error=DenseRetrievalError("qdrant unavailable")),
         )
         with self.assertRaises(HybridRetrievalError):
-            dense_failing.retrieve("attention", db_session=object())
+            dense_failing.retrieve("attention", db_session=object(), user_id=self.user_id)
 
 
 if __name__ == "__main__":

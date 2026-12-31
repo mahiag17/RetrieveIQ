@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.db.models import Document, DocumentChunk
@@ -99,21 +100,131 @@ def load_benchmark_metadata(
     return mapping
 
 
-def _mark_document_failed(db_session: Session, doc_id: str) -> None:
-    """Best-effort update of an existing document's status to ``failed``."""
+def _mark_document_failed(
+    db_session: Session,
+    doc_id: str,
+    *,
+    expected_user_id: uuid.UUID | None = None,
+    expected_document_id: uuid.UUID | None = None,
+    is_shared: bool | None = None,
+) -> bool:
+    """Atomically mark an existing document ``failed`` only if ownership and sharing still match."""
     try:
         db_session.rollback()
-        existing = db_session.execute(
-            select(Document).where(Document.doc_id == doc_id)
-        ).scalar_one_or_none()
-        if existing is not None:
-            existing.status = STATUS_FAILED
-            db_session.commit()
+        db_session.expire_all()
+        if expected_user_id is not None and is_shared is True:
+            return False
+
+        where_clauses: list[Any] = [Document.doc_id == doc_id]
+        if expected_document_id is not None:
+            where_clauses.append(Document.id == expected_document_id)
+
+        if expected_user_id is not None:
+            where_clauses.append(Document.user_id == expected_user_id)
+            where_clauses.append(Document.is_shared.is_(False))
+        else:
+            where_clauses.append(Document.user_id.is_(None))
+            if is_shared is not None:
+                where_clauses.append(Document.is_shared.is_(is_shared))
+            else:
+                where_clauses.append(Document.is_shared.is_(False))
+
+        result = db_session.execute(
+            update(Document)
+            .where(*where_clauses)
+            .values(status=STATUS_FAILED)
+        )
+        if result.rowcount != 1:
+            db_session.rollback()
+            return False
+        db_session.commit()
+        return True
     except Exception:
         try:
             db_session.rollback()
         except Exception:
             pass
+        return False
+
+
+class _OwnershipCheckError(ValueError):
+    """Internal error signaling an ownership, UUID, or sharing invariant violation."""
+
+
+def _verify_existing_document_ownership(
+    document: Document | None,
+    *,
+    doc_id: str,
+    expected_user_id: uuid.UUID | None,
+    expected_document_id: uuid.UUID | None,
+    is_shared: bool | None,
+) -> None:
+    """Validate ownership and sharing invariants before mutating a Document row."""
+    if document is None:
+        if expected_user_id is not None or expected_document_id is not None:
+            raise _OwnershipCheckError(
+                f"Target document '{doc_id}' no longer exists for owner ingestion."
+            )
+        return
+
+    if expected_document_id is not None and document.id != expected_document_id:
+        raise _OwnershipCheckError(
+            f"Document UUID mismatch for doc_id '{doc_id}'."
+        )
+    if expected_user_id is not None and (
+        document.user_id != expected_user_id or document.is_shared
+    ):
+        raise _OwnershipCheckError(
+            f"Ownership mismatch for doc_id '{doc_id}'."
+        )
+
+    if is_shared is True and document.user_id is not None:
+        raise _OwnershipCheckError(
+            f"Refusing to convert user-owned document '{doc_id}' into a shared benchmark document."
+        )
+    if is_shared is False and document.is_shared:
+        raise _OwnershipCheckError(
+            f"Refusing to overwrite shared benchmark document '{doc_id}' during private ingestion."
+        )
+
+
+def _ownership_where_clauses(
+    *,
+    doc_id: str,
+    document: Document,
+    expected_user_id: uuid.UUID | None,
+    expected_document_id: uuid.UUID | None,
+    is_shared: bool | None,
+    require_final_shared_state: bool = False,
+) -> list[Any]:
+    """Build atomic SQL WHERE predicates matching verified document ownership."""
+    clauses: list[Any] = [
+        Document.id == document.id,
+        Document.doc_id == doc_id,
+    ]
+    if expected_document_id is not None:
+        clauses.append(Document.id == expected_document_id)
+
+    if expected_user_id is not None:
+        clauses.append(Document.user_id == expected_user_id)
+        clauses.append(Document.is_shared.is_(False))
+    elif document.user_id is None:
+        clauses.append(Document.user_id.is_(None))
+    else:
+        clauses.append(Document.user_id == document.user_id)
+
+    if is_shared is False:
+        clauses.append(Document.is_shared.is_(False))
+    elif is_shared is True:
+        clauses.append(Document.user_id.is_(None))
+        if require_final_shared_state:
+            clauses.append(Document.is_shared.is_(True))
+        else:
+            clauses.append(Document.is_shared.is_(document.is_shared))
+    else:
+        clauses.append(Document.is_shared.is_(document.is_shared))
+
+    return clauses
 
 
 def _upsert_document_and_chunks(
@@ -125,15 +236,31 @@ def _upsert_document_and_chunks(
     file_path: str,
     page_count: int,
     chunks: list[ChunkContent],
+    expected_user_id: uuid.UUID | None = None,
+    expected_document_id: uuid.UUID | None = None,
+    is_shared: bool | None = None,
 ) -> Document:
-    """Persist or update a Document and its DocumentChunks idempotently."""
+    """Persist or update a Document and its DocumentChunks atomically within one transaction."""
+    db_session.expire_all()
     document = db_session.execute(
-        select(Document).where(Document.doc_id == doc_id)
+        select(Document)
+        .where(Document.doc_id == doc_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
+
+    _verify_existing_document_ownership(
+        document,
+        doc_id=doc_id,
+        expected_user_id=expected_user_id,
+        expected_document_id=expected_document_id,
+        is_shared=is_shared,
+    )
 
     if document is None:
         document = Document(
             user_id=None,
+            is_shared=bool(is_shared) if is_shared is not None else False,
             doc_id=doc_id,
             title=title,
             filename=filename,
@@ -144,12 +271,34 @@ def _upsert_document_and_chunks(
         db_session.add(document)
         db_session.flush()
     else:
-        document.title = title
-        document.filename = filename
-        document.file_path = file_path
-        document.page_count = page_count
-        document.status = STATUS_PROCESSING
-        db_session.flush()
+        update_values: dict[str, Any] = {
+            "title": title,
+            "filename": filename,
+            "file_path": file_path,
+            "page_count": page_count,
+            "status": STATUS_PROCESSING,
+        }
+        if is_shared is not None and document.user_id is None:
+            update_values["is_shared"] = is_shared
+
+        update_where = _ownership_where_clauses(
+            doc_id=doc_id,
+            document=document,
+            expected_user_id=expected_user_id,
+            expected_document_id=expected_document_id,
+            is_shared=is_shared,
+            require_final_shared_state=False,
+        )
+        update_result = db_session.execute(
+            update(Document)
+            .where(*update_where)
+            .values(**update_values)
+        )
+        if update_result.rowcount != 1:
+            raise _OwnershipCheckError(
+                f"Concurrent ownership or sharing change detected during upsert for doc_id '{doc_id}'."
+            )
+        db_session.refresh(document)
 
     existing_chunks = {
         row.chunk_id: row
@@ -207,6 +356,9 @@ def ingest_pdf(
     embedding_batch_size: int | None = None,
     upsert_batch_size: int = DEFAULT_UPSERT_BATCH_SIZE,
     remove_headers_footers: bool = True,
+    expected_user_id: uuid.UUID | None = None,
+    expected_document_id: uuid.UUID | None = None,
+    is_shared: bool | None = None,
 ) -> IngestionResult:
     """Ingest a single PDF through extract → clean → chunk → Postgres → embed → Qdrant.
 
@@ -223,11 +375,59 @@ def ingest_pdf(
     display_title = title.strip() if isinstance(title, str) and title.strip() else path.stem
     stored_path = _normalize_file_path(path)
 
+    failure_user_id: uuid.UUID | None = expected_user_id
+    failure_document_id: uuid.UUID | None = expected_document_id
+    failure_is_shared: bool | None = (
+        False if expected_user_id is not None else is_shared
+    )
+
+    # Pre-check ownership/sharing invariants before extracting or modifying Qdrant.
+    if expected_user_id is not None or expected_document_id is not None or is_shared is not None:
+        started_outside_tx = not db_session.in_transaction()
+        try:
+            existing_doc = db_session.execute(
+                select(Document)
+                .where(Document.doc_id == clean_doc_id)
+                .execution_options(populate_existing=True)
+            ).scalar_one_or_none()
+            _verify_existing_document_ownership(
+                existing_doc,
+                doc_id=clean_doc_id,
+                expected_user_id=expected_user_id,
+                expected_document_id=expected_document_id,
+                is_shared=is_shared,
+            )
+            if existing_doc is not None:
+                if failure_document_id is None:
+                    failure_document_id = existing_doc.id
+                if failure_user_id is None:
+                    failure_user_id = existing_doc.user_id
+                failure_is_shared = bool(existing_doc.is_shared)
+        except Exception as exc:
+            if started_outside_tx:
+                try:
+                    db_session.rollback()
+                except Exception:
+                    pass
+            raise IngestionError(
+                f"Ownership check failed for doc_id '{clean_doc_id}': {exc}",
+                doc_id=clean_doc_id,
+                stage="ownership_check",
+            ) from exc
+        if started_outside_tx:
+            db_session.rollback()
+
     # 1. Extract pages
     try:
         pages = load_pdf(path, clean_doc_id)
     except Exception as exc:
-        _mark_document_failed(db_session, clean_doc_id)
+        _mark_document_failed(
+            db_session,
+            clean_doc_id,
+            expected_user_id=failure_user_id,
+            expected_document_id=failure_document_id,
+            is_shared=failure_is_shared,
+        )
         raise IngestionError(
             f"Failed to load PDF '{path}' for doc_id '{clean_doc_id}': {exc}",
             doc_id=clean_doc_id,
@@ -246,7 +446,13 @@ def ingest_pdf(
             if "\x00" in page_entry["text"]:
                 page_entry["text"] = page_entry["text"].replace("\x00", "")
     except Exception as exc:
-        _mark_document_failed(db_session, clean_doc_id)
+        _mark_document_failed(
+            db_session,
+            clean_doc_id,
+            expected_user_id=failure_user_id,
+            expected_document_id=failure_document_id,
+            is_shared=failure_is_shared,
+        )
         raise IngestionError(
             f"Failed to clean pages for doc_id '{clean_doc_id}': {exc}",
             doc_id=clean_doc_id,
@@ -264,7 +470,13 @@ def ingest_pdf(
         if not chunks:
             raise ValueError("Chunking produced zero non-empty chunks.")
     except Exception as exc:
-        _mark_document_failed(db_session, clean_doc_id)
+        _mark_document_failed(
+            db_session,
+            clean_doc_id,
+            expected_user_id=failure_user_id,
+            expected_document_id=failure_document_id,
+            is_shared=failure_is_shared,
+        )
         raise IngestionError(
             f"Failed to chunk pages for doc_id '{clean_doc_id}': {exc}",
             doc_id=clean_doc_id,
@@ -281,21 +493,52 @@ def ingest_pdf(
             file_path=stored_path,
             page_count=page_count,
             chunks=chunks,
+            expected_user_id=expected_user_id,
+            expected_document_id=expected_document_id,
+            is_shared=is_shared,
         )
+    except _OwnershipCheckError as exc:
+        try:
+            db_session.rollback()
+        except Exception:
+            pass
+        raise IngestionError(
+            f"Ownership check failed for doc_id '{clean_doc_id}': {exc}",
+            doc_id=clean_doc_id,
+            stage="ownership_check",
+        ) from exc
     except Exception as exc:
-        _mark_document_failed(db_session, clean_doc_id)
+        _mark_document_failed(
+            db_session,
+            clean_doc_id,
+            expected_user_id=failure_user_id,
+            expected_document_id=failure_document_id,
+            is_shared=failure_is_shared,
+        )
         raise IngestionError(
             f"Failed to persist PostgreSQL records for doc_id '{clean_doc_id}': {exc}",
             doc_id=clean_doc_id,
             stage="postgres_upsert",
         ) from exc
 
+    if failure_document_id is None:
+        failure_document_id = document.id
+    if failure_user_id is None:
+        failure_user_id = document.user_id
+    failure_is_shared = bool(document.is_shared)
+
     # 5. Ensure Qdrant collection, remove stale vectors for doc_id, embed & upsert in batches
     embeddings_generated = 0
     vectors_upserted = 0
     batch_size = embedding_batch_size or embedder.batch_size
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
-        _mark_document_failed(db_session, clean_doc_id)
+        _mark_document_failed(
+            db_session,
+            clean_doc_id,
+            expected_user_id=failure_user_id,
+            expected_document_id=failure_document_id,
+            is_shared=failure_is_shared,
+        )
         raise IngestionError(
             f"Invalid embedding batch size {batch_size!r} for doc_id '{clean_doc_id}'.",
             doc_id=clean_doc_id,
@@ -306,29 +549,96 @@ def ingest_pdf(
         vector_store.ensure_collection()
         vector_store.delete_by_doc_id(clean_doc_id)
 
+        payload_user_id = str(document.user_id) if document.user_id is not None else None
+        payload_is_shared = bool(document.is_shared)
+
         for start in range(0, len(chunks), batch_size):
             batch_chunks = chunks[start : start + batch_size]
             batch_vectors = embedder.embed_documents([c["text"] for c in batch_chunks])
             embeddings_generated += int(batch_vectors.shape[0])
+            payload_chunks = [
+                {
+                    **chunk,
+                    "user_id": payload_user_id,
+                    "is_shared": payload_is_shared,
+                }
+                for chunk in batch_chunks
+            ]
             vectors_upserted += vector_store.upsert_chunks(
-                batch_chunks,
+                payload_chunks,
                 batch_vectors,
                 batch_size=upsert_batch_size,
             )
     except Exception as exc:
-        _mark_document_failed(db_session, clean_doc_id)
+        _mark_document_failed(
+            db_session,
+            clean_doc_id,
+            expected_user_id=failure_user_id,
+            expected_document_id=failure_document_id,
+            is_shared=failure_is_shared,
+        )
         raise IngestionError(
             f"Failed during Qdrant embedding/upsert for doc_id '{clean_doc_id}': {exc}",
             doc_id=clean_doc_id,
             stage="qdrant_upsert",
         ) from exc
 
-    # 6. Mark document completed only after both PostgreSQL and Qdrant succeed
+    # 6. Atomically re-verify ownership and mark document completed only after Qdrant succeeds
     try:
-        document.status = STATUS_COMPLETED
+        db_session.expire_all()
+        latest_document = db_session.execute(
+            select(Document)
+            .where(Document.doc_id == clean_doc_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).scalar_one_or_none()
+        if latest_document is None:
+            raise _OwnershipCheckError(
+                f"Target document '{clean_doc_id}' no longer exists before completion."
+            )
+        _verify_existing_document_ownership(
+            latest_document,
+            doc_id=clean_doc_id,
+            expected_user_id=expected_user_id,
+            expected_document_id=expected_document_id,
+            is_shared=is_shared,
+        )
+        completion_where = _ownership_where_clauses(
+            doc_id=clean_doc_id,
+            document=latest_document,
+            expected_user_id=expected_user_id,
+            expected_document_id=expected_document_id,
+            is_shared=is_shared,
+            require_final_shared_state=True,
+        )
+        completion_result = db_session.execute(
+            update(Document)
+            .where(*completion_where)
+            .values(status=STATUS_COMPLETED)
+        )
+        if completion_result.rowcount != 1:
+            raise _OwnershipCheckError(
+                f"Concurrent ownership or sharing change detected before completion for doc_id '{clean_doc_id}'."
+            )
         db_session.commit()
+    except _OwnershipCheckError as exc:
+        try:
+            db_session.rollback()
+        except Exception:
+            pass
+        raise IngestionError(
+            f"Ownership check failed for doc_id '{clean_doc_id}': {exc}",
+            doc_id=clean_doc_id,
+            stage="ownership_check",
+        ) from exc
     except Exception as exc:
-        _mark_document_failed(db_session, clean_doc_id)
+        _mark_document_failed(
+            db_session,
+            clean_doc_id,
+            expected_user_id=failure_user_id,
+            expected_document_id=failure_document_id,
+            is_shared=failure_is_shared,
+        )
         raise IngestionError(
             f"Failed to finalize document status for doc_id '{clean_doc_id}': {exc}",
             doc_id=clean_doc_id,

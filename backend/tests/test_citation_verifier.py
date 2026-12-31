@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import sys
 import unittest
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -273,9 +274,10 @@ class TestAgentCitationVerifierIntegration(unittest.TestCase):
             verifier=CitationVerifier(),
         )
 
+        uid = uuid.uuid4()
         final_state = graph.invoke(
-            create_initial_state("How many encoder layers?"),
-            config={"configurable": {"db_session": object()}},
+            create_initial_state("How many encoder layers?", user_id=uid),
+            config={"configurable": {"db_session": object(), "authenticated_user_id": str(uid)}},
         )
 
         self.assertTrue(final_state["abstained"])

@@ -17,6 +17,7 @@ from sqlalchemy import (
     String,
     Text,
     Uuid,
+    false,
     func,
     true,
 )
@@ -84,6 +85,11 @@ class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (
         CheckConstraint("page_count > 0", name="page_count_positive"),
+        CheckConstraint(
+            "(NOT is_shared) OR user_id IS NULL",
+            name="shared_documents_have_no_owner",
+        ),
+        Index("ix_documents_user_id_is_shared", "user_id", "is_shared"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -95,6 +101,13 @@ class Document(Base):
         Uuid(as_uuid=True),
         ForeignKey("users.id", ondelete="SET NULL"),
         nullable=True,
+        index=True,
+    )
+    is_shared: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=false(),
         index=True,
     )
     doc_id: Mapped[str] = mapped_column(

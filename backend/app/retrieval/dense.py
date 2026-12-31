@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+import uuid
+from collections.abc import Sequence
+from typing import Any, TypedDict
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -11,6 +13,13 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db.models import Document, DocumentChunk
 from app.retrieval.embedder import EmbeddingError, EmbeddingGenerator
+from app.retrieval.tenant import (
+    MissingTenantContextError,
+    document_access_filter,
+    parse_tenant_user_id,
+    shared_document_filter,
+    validate_qdrant_filter,
+)
 from app.retrieval.vector_store import QdrantVectorStore, VectorStoreError
 
 
@@ -46,15 +55,12 @@ class DenseRetriever:
             raise ValueError(f"default_top_k must be a positive integer, got {resolved_top_k!r}.")
         self.default_top_k = resolved_top_k
 
-    def retrieve(
+    def _validate_query_args(
         self,
         question: str,
-        db_session: Session,
-        *,
-        top_k: int | None = None,
-        doc_id: str | None = None,
-    ) -> list[RetrievedPassage]:
-        """Retrieve ranked passages for ``question`` with exact PostgreSQL text and page metadata."""
+        top_k: int | None,
+        doc_id: str | None,
+    ) -> tuple[str, int, str | None]:
         if not isinstance(question, str) or not question.strip():
             raise ValueError("question must be a non-empty string.")
 
@@ -62,23 +68,32 @@ class DenseRetriever:
         if isinstance(resolved_top_k, bool) or not isinstance(resolved_top_k, int) or resolved_top_k <= 0:
             raise ValueError(f"top_k must be a positive integer, got {resolved_top_k!r}.")
 
-        if doc_id is not None and (not isinstance(doc_id, str) or not doc_id.strip()):
-            raise ValueError("doc_id filter must be a non-empty string when provided.")
+        normalized_doc_id: str | None = None
+        if doc_id is not None:
+            if not isinstance(doc_id, str) or not doc_id.strip():
+                raise ValueError("doc_id filter must be a non-empty string when provided.")
+            normalized_doc_id = doc_id.strip()
 
-        try:
-            query_vector = self.embedder.embed_query(question.strip())
-            hits = self.vector_store.search(
-                query_vector,
-                top_k=resolved_top_k,
-                doc_id=doc_id.strip() if doc_id is not None else None,
-            )
-        except (EmbeddingError, VectorStoreError) as exc:
-            raise DenseRetrievalError(f"Vector search failed: {exc}") from exc
+        return question.strip(), resolved_top_k, normalized_doc_id
 
+    def _hydrate_hits(
+        self,
+        db_session: Session,
+        hits: Sequence[dict[str, Any]],
+        *,
+        visibility_predicate: Any | None,
+        normalized_doc_id: str | None,
+    ) -> list[RetrievedPassage]:
         if not hits:
             return []
 
         chunk_ids = [hit["chunk_id"] for hit in hits]
+        where_clauses: list[Any] = [DocumentChunk.chunk_id.in_(chunk_ids)]
+        if visibility_predicate is not None:
+            where_clauses.append(visibility_predicate)
+        if normalized_doc_id is not None:
+            where_clauses.append(Document.doc_id == normalized_doc_id)
+
         try:
             rows = db_session.execute(
                 select(
@@ -89,7 +104,7 @@ class DenseRetriever:
                     Document.title,
                 )
                 .join(Document, DocumentChunk.document_id == Document.id)
-                .where(DocumentChunk.chunk_id.in_(chunk_ids))
+                .where(*where_clauses)
             ).all()
         except SQLAlchemyError as exc:
             raise DenseRetrievalError(
@@ -123,3 +138,108 @@ class DenseRetriever:
             )
 
         return passages
+
+    def retrieve(
+        self,
+        question: str,
+        db_session: Session,
+        *,
+        user_id: uuid.UUID | str | None = None,
+        top_k: int | None = None,
+        doc_id: str | None = None,
+        query_filter: Any | None = None,
+    ) -> list[RetrievedPassage]:
+        """Retrieve top-k tenant-isolated passages for an authenticated user."""
+        resolved_uid = parse_tenant_user_id(user_id)
+        normalized_q, resolved_top_k, normalized_doc_id = self._validate_query_args(
+            question, top_k, doc_id
+        )
+        validate_qdrant_filter(query_filter)
+
+        try:
+            query_vector = self.embedder.embed_query(normalized_q)
+            search_kwargs: dict[str, Any] = {
+                "top_k": resolved_top_k,
+                "doc_id": normalized_doc_id,
+                "user_id": resolved_uid,
+            }
+            if query_filter is not None:
+                search_kwargs["query_filter"] = query_filter
+            hits = self.vector_store.search(query_vector, **search_kwargs)
+        except MissingTenantContextError:
+            raise
+        except (EmbeddingError, VectorStoreError) as exc:
+            raise DenseRetrievalError(f"Vector search failed: {exc}") from exc
+
+        return self._hydrate_hits(
+            db_session,
+            hits,
+            visibility_predicate=document_access_filter(resolved_uid),
+            normalized_doc_id=normalized_doc_id,
+        )
+
+    def retrieve_shared(
+        self,
+        question: str,
+        db_session: Session,
+        *,
+        top_k: int | None = None,
+        doc_id: str | None = None,
+    ) -> list[RetrievedPassage]:
+        """Retrieve passages restricted strictly to shared benchmark documents."""
+        normalized_q, resolved_top_k, normalized_doc_id = self._validate_query_args(
+            question, top_k, doc_id
+        )
+
+        try:
+            query_vector = self.embedder.embed_query(normalized_q)
+            hits = self.vector_store.search_shared(
+                query_vector,
+                top_k=resolved_top_k,
+                doc_id=normalized_doc_id,
+            )
+        except (EmbeddingError, VectorStoreError) as exc:
+            raise DenseRetrievalError(f"Shared vector search failed: {exc}") from exc
+
+        return self._hydrate_hits(
+            db_session,
+            hits,
+            visibility_predicate=shared_document_filter(),
+            normalized_doc_id=normalized_doc_id,
+        )
+
+    def retrieve_unrestricted_for_benchmark(
+        self,
+        question: str,
+        db_session: Session,
+        *,
+        top_k: int | None = None,
+        doc_id: str | None = None,
+        trusted_benchmark: bool = True,
+    ) -> list[RetrievedPassage]:
+        """Explicit internal benchmark retrieval without tenant filtering (trusted CLI only)."""
+        if trusted_benchmark is not True:
+            raise MissingTenantContextError(
+                "retrieve_unrestricted_for_benchmark requires trusted_benchmark=True."
+            )
+        normalized_q, resolved_top_k, normalized_doc_id = self._validate_query_args(
+            question, top_k, doc_id
+        )
+
+        try:
+            query_vector = self.embedder.embed_query(normalized_q)
+            hits = self.vector_store.search_benchmark_unrestricted(
+                query_vector,
+                top_k=resolved_top_k,
+                doc_id=normalized_doc_id,
+                trusted_benchmark=True,
+            )
+        except (EmbeddingError, VectorStoreError) as exc:
+            raise DenseRetrievalError(f"Vector search failed: {exc}") from exc
+
+        return self._hydrate_hits(
+            db_session,
+            hits,
+            visibility_predicate=None,
+            normalized_doc_id=normalized_doc_id,
+        )

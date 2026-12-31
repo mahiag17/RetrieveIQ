@@ -27,7 +27,7 @@ from app.retrieval.embedder import EmbeddingGenerator
 from app.retrieval.hybrid import HybridRetriever
 from app.retrieval.reranker import CrossEncoderReranker
 from app.retrieval.vector_store import QdrantVectorStore
-from app.services.conversations import get_or_create_guest_user
+from app.services.conversations import GUEST_USER_EMAIL, GUEST_USER_PASSWORD_HASH
 
 
 @lru_cache
@@ -119,11 +119,6 @@ def get_citation_verifier() -> CitationVerifier:
 _bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def get_guest_user(db: Session = Depends(get_db)) -> User:
-    """Explicitly resolve the shared guest user for legacy unauthenticated routes (pre-Stage 10.5)."""
-    return get_or_create_guest_user(db)
-
-
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
     db: Session = Depends(get_db),
@@ -171,6 +166,12 @@ def get_current_user(
     if user is None or not user.is_active:
         raise auth_error
     if user.token_version != token_payload.token_version:
+        raise auth_error
+    if (
+        user.email == GUEST_USER_EMAIL
+        or user.role == "guest"
+        or user.password_hash == GUEST_USER_PASSWORD_HASH
+    ):
         raise auth_error
 
     return user

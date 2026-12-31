@@ -77,15 +77,33 @@ class _FakeQdrantClient:
         q_vec = np.asarray(query, dtype=np.float32)
         q_norm = np.linalg.norm(q_vec) or 1.0
 
-        required_doc_id: str | None = None
-        if query_filter and query_filter.must:
-            for condition in query_filter.must:
-                if getattr(condition, "key", None) == "doc_id":
-                    required_doc_id = condition.match.value
+        def _matches_filter(payload: dict[str, Any], flt: qmodels.Filter | None) -> bool:
+            if flt is None:
+                return True
+            if flt.must:
+                for cond in flt.must:
+                    if isinstance(cond, qmodels.Filter):
+                        if not _matches_filter(payload, cond):
+                            return False
+                    elif payload.get(cond.key) != cond.match.value:
+                        return False
+            if flt.should:
+                matched_any = False
+                for cond in flt.should:
+                    if isinstance(cond, qmodels.Filter):
+                        if _matches_filter(payload, cond):
+                            matched_any = True
+                            break
+                    elif payload.get(cond.key) == cond.match.value:
+                        matched_any = True
+                        break
+                if not matched_any:
+                    return False
+            return True
 
         scored = []
         for point in store.values():
-            if required_doc_id is not None and point.payload.get("doc_id") != required_doc_id:
+            if not _matches_filter(point.payload, query_filter):
                 continue
             p_vec = np.asarray(point.vector, dtype=np.float32)
             p_norm = np.linalg.norm(p_vec) or 1.0
@@ -201,11 +219,11 @@ class TestQdrantVectorStore(unittest.TestCase):
         vecs[0, 0] = 1.0
         vecs[1, 1] = 1.0
         vecs[2, 2] = 1.0
-        store.upsert_chunks(chunks, vecs)
+        store.upsert_chunks(chunks, vecs, is_shared=True)
 
         query = np.zeros((384,), dtype=np.float32)
         query[1] = 1.0
-        results = store.search(query, top_k=2)
+        results = store.search_benchmark_unrestricted(query, top_k=2)
 
         self.assertEqual(len(results), 2)
         self.assertEqual(results[0]["chunk_id"], "colbert_p0002_c0000_bbb111222333")
@@ -213,13 +231,13 @@ class TestQdrantVectorStore(unittest.TestCase):
         self.assertEqual(results[0]["page"], 2)
         self.assertAlmostEqual(results[0]["score"], 1.0, places=5)
 
-        filtered = store.search(query, top_k=5, doc_id="dpr")
+        filtered = store.search_benchmark_unrestricted(query, top_k=5, doc_id="dpr")
         self.assertEqual(len(filtered), 1)
         self.assertEqual(filtered[0]["doc_id"], "dpr")
 
         store.delete_by_doc_id("colbert")
         self.assertEqual(store.get_collection_status()["points_count"], 1)
-        remaining = store.search(query, top_k=5)
+        remaining = store.search_benchmark_unrestricted(query, top_k=5)
         self.assertEqual([r["doc_id"] for r in remaining], ["dpr"])
 
     def test_connection_errors_are_wrapped_in_vector_store_error(self) -> None:
@@ -251,8 +269,8 @@ class TestQdrantOptionalIntegration(unittest.TestCase):
             ]
             vec = np.zeros((1, 384), dtype=np.float32)
             vec[0, 0] = 1.0
-            self.assertEqual(store.upsert_chunks(chunks, vec), 1)
-            hits = store.search(vec[0], top_k=1)
+            self.assertEqual(store.upsert_chunks(chunks, vec, is_shared=True), 1)
+            hits = store.search_benchmark_unrestricted(vec[0], top_k=1)
             self.assertEqual(len(hits), 1)
             self.assertEqual(hits[0]["chunk_id"], "test_p0001_c0000_000000000001")
             store.delete_by_doc_id("test_doc")

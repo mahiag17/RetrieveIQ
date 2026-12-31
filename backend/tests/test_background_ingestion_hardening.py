@@ -22,7 +22,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from app.db.base import Base  # noqa: E402
-from app.db.models import Document, DocumentChunk  # noqa: E402
+from app.db.models import Document, DocumentChunk, User  # noqa: E402
 from app.db.session import create_db_engine  # noqa: E402
 from app.ingestion.pipeline import (  # noqa: E402
     STATUS_COMPLETED,
@@ -127,6 +127,18 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
             expire_on_commit=False,
             class_=Session,
         )
+        with self.SessionFactory() as db:
+            self.owner = User(
+                email="hardening-owner@retrieveiq.local",
+                password_hash="!disabled-test!",
+                is_active=True,
+                role="user",
+                token_version=0,
+            )
+            db.add(self.owner)
+            db.commit()
+            db.refresh(self.owner)
+        self.doc_uuids: dict[str, Any] = {}
 
     def tearDown(self) -> None:
         self.engine.dispose()
@@ -140,23 +152,28 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
         error_message: str | None = None,
         pdf_path: Path | None = None,
         pages: list[str] | None = None,
+        user_id: Any = ...,
+        is_shared: bool = False,
     ) -> Path:
         target = pdf_path or (self.upload_dir / f"{doc_id}.pdf")
         target.write_bytes(_pdf_bytes(pages or ["Page one text.", "Page two text."]))
+        resolved_user_id = self.owner.id if user_id is ... else user_id
         with self.SessionFactory() as db:
-            db.add(
-                Document(
-                    user_id=None,
-                    doc_id=doc_id,
-                    title=f"Title {doc_id}",
-                    filename=target.name,
-                    file_path=str(target),
-                    page_count=len(pages or ["p1", "p2"]),
-                    status=status,
-                    error_message=error_message,
-                )
+            doc = Document(
+                user_id=resolved_user_id,
+                is_shared=is_shared,
+                doc_id=doc_id,
+                title=f"Title {doc_id}",
+                filename=target.name,
+                file_path=str(target),
+                page_count=len(pages or ["p1", "p2"]),
+                status=status,
+                error_message=error_message,
             )
+            db.add(doc)
             db.commit()
+            db.refresh(doc)
+            self.doc_uuids[doc_id] = doc.id
         return target
 
     def test_successful_ingestion_transitions_status_clears_stale_error_and_closes_session(self) -> None:
@@ -198,6 +215,8 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
         with patch("app.services.documents.ingest_pdf", side_effect=spy_ingest):
             run_document_ingestion_task(
                 doc_id="retry_doc",
+                expected_user_id=self.owner.id,
+                expected_document_id=self.doc_uuids["retry_doc"],
                 pdf_path=pdf_path,
                 title="Title retry_doc",
                 session_factory=tracked_factory,
@@ -240,6 +259,8 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
 
         run_document_ingestion_task(
             doc_id="partial_fail_doc",
+            expected_user_id=self.owner.id,
+            expected_document_id=self.doc_uuids["partial_fail_doc"],
             pdf_path=pdf_path,
             title="Partial Fail",
             session_factory=self.SessionFactory,
@@ -311,6 +332,8 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
         with patch("app.services.documents.ingest_pdf", side_effect=broken_ingest):
             run_document_ingestion_task(
                 doc_id="unexpected_doc",
+                expected_user_id=self.owner.id,
+                expected_document_id=self.doc_uuids["unexpected_doc"],
                 pdf_path=pdf_path,
                 title="Unexpected",
                 session_factory=tracked_factory,
@@ -342,6 +365,8 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
 
         run_document_ingestion_task(
             doc_id="cleanup_err_doc",
+            expected_user_id=self.owner.id,
+            expected_document_id=self.doc_uuids["cleanup_err_doc"],
             pdf_path=pdf_path,
             title="Cleanup Err",
             session_factory=tracked_factory,
@@ -373,12 +398,14 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
                     prepare_and_create_pending_document(
                         upload_file=upload,
                         db=db,
+                        user_id=self.owner.id,
                         upload_dir=self.upload_dir,
                         max_upload_size_bytes=512 * 1024,
                         doc_id="partial_upload_doc",
                     )
 
-        leftover_files = list(self.upload_dir.iterdir())
+        user_upload_dir = self.upload_dir / str(self.owner.id)
+        leftover_files = list(user_upload_dir.iterdir()) if user_upload_dir.exists() else []
         self.assertEqual(leftover_files, [])
 
     def test_deleted_document_while_pending_skips_ingestion_without_resurrecting(self) -> None:
@@ -386,9 +413,12 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
         pdf_path.write_bytes(_pdf_bytes(["Should never be ingested."]))
         # Note: doc row was deleted before task ran!
         store = _FakeVectorStore()
+        import uuid as uuid_lib
         with patch("app.services.documents.ingest_pdf") as mock_ingest:
             run_document_ingestion_task(
                 doc_id="deleted_pending",
+                expected_user_id=self.owner.id,
+                expected_document_id=uuid_lib.uuid4(),
                 pdf_path=pdf_path,
                 title="Deleted",
                 session_factory=self.SessionFactory,
@@ -427,6 +457,8 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
                 target=run_document_ingestion_task,
                 kwargs={
                     "doc_id": "concurrent_doc",
+                    "expected_user_id": self.owner.id,
+                    "expected_document_id": self.doc_uuids["concurrent_doc"],
                     "pdf_path": pdf_path,
                     "title": "Concurrent",
                     "session_factory": self.SessionFactory,
@@ -440,6 +472,8 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
             # Second concurrent task for same doc_id must exit immediately without calling ingest_pdf
             run_document_ingestion_task(
                 doc_id="concurrent_doc",
+                expected_user_id=self.owner.id,
+                expected_document_id=self.doc_uuids["concurrent_doc"],
                 pdf_path=pdf_path,
                 title="Concurrent",
                 session_factory=self.SessionFactory,
@@ -456,6 +490,8 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
         with patch("app.services.documents.ingest_pdf") as mock_ingest:
             run_document_ingestion_task(
                 doc_id="concurrent_doc",
+                expected_user_id=self.owner.id,
+                expected_document_id=self.doc_uuids["concurrent_doc"],
                 pdf_path=pdf_path,
                 title="Concurrent",
                 session_factory=self.SessionFactory,
@@ -474,7 +510,8 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
         with self.SessionFactory() as db:
             db.add(
                 Document(
-                    user_id=None,
+                    user_id=self.owner.id,
+                    is_shared=False,
                     doc_id="protected_paper_ref",
                     title="Protected Paper",
                     filename=protected_pdf.name,
@@ -488,6 +525,7 @@ class TestBackgroundIngestionHardening(unittest.TestCase):
             res = delete_document_and_data(
                 db,
                 doc_id="protected_paper_ref",
+                user_id=self.owner.id,
                 vector_store=_FakeVectorStore(),  # type: ignore[arg-type]
                 upload_dir=self.upload_dir,
             )
