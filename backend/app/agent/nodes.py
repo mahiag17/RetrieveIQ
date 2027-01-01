@@ -22,7 +22,12 @@ from app.citations.verifier import CitationVerifier
 from app.llm.base import BaseLLM
 from app.retrieval.dense import RetrievedPassage
 from app.retrieval.dispatcher import RetrievalDispatcher
-from app.retrieval.tenant import MissingTenantContextError, parse_tenant_user_id
+from app.retrieval.tenant import (
+    MissingTenantContextError,
+    filter_passages_by_document_selection,
+    normalize_document_filters,
+    parse_tenant_user_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -181,32 +186,46 @@ def _build_retrieve_node(
         if not trusted_benchmark_unrestricted:
             resolved_uid = _resolve_tenant_user_id(state, config)
 
+        normalized_doc_id, normalized_doc_ids = normalize_document_filters(
+            state.get("doc_id"),
+            state.get("doc_ids"),
+        )
+
         t0 = clock()
         if trusted_benchmark_unrestricted:
-            passages = list(
-                dispatcher.retrieve_unrestricted_for_benchmark(
-                    method=state["retrieval_method"],
-                    question=query,
-                    db_session=session,
-                    top_k=state["top_k"],
-                    candidate_k=state["candidate_k"],
-                    doc_id=state.get("doc_id"),
-                    trusted_benchmark=True,
-                )
+            bench_kwargs: dict[str, Any] = {
+                "method": state["retrieval_method"],
+                "question": query,
+                "db_session": session,
+                "top_k": state["top_k"],
+                "candidate_k": state["candidate_k"],
+                "doc_id": normalized_doc_id,
+                "trusted_benchmark": True,
+            }
+            if normalized_doc_ids is not None:
+                bench_kwargs["doc_ids"] = list(normalized_doc_ids)
+            raw_passages = list(
+                dispatcher.retrieve_unrestricted_for_benchmark(**bench_kwargs)
             )
         else:
             assert resolved_uid is not None
-            passages = list(
-                dispatcher.retrieve(
-                    method=state["retrieval_method"],
-                    question=query,
-                    db_session=session,
-                    user_id=resolved_uid,
-                    top_k=state["top_k"],
-                    candidate_k=state["candidate_k"],
-                    doc_id=state.get("doc_id"),
-                )
-            )
+            retrieve_kwargs: dict[str, Any] = {
+                "method": state["retrieval_method"],
+                "question": query,
+                "db_session": session,
+                "user_id": resolved_uid,
+                "top_k": state["top_k"],
+                "candidate_k": state["candidate_k"],
+                "doc_id": normalized_doc_id,
+            }
+            if normalized_doc_ids is not None:
+                retrieve_kwargs["doc_ids"] = list(normalized_doc_ids)
+            raw_passages = list(dispatcher.retrieve(**retrieve_kwargs))
+        passages = filter_passages_by_document_selection(
+            raw_passages,
+            doc_id=normalized_doc_id,
+            doc_ids=normalized_doc_ids,
+        )
         elapsed_ms = max(0.0, (clock() - t0) * 1000.0)
 
         pool: dict[str, RetrievedPassage] = dict(
@@ -239,6 +258,10 @@ def _build_retrieve_node(
             "current_passages": passages,
             "accumulated_passages": accumulated,
             "retrieved_chunk_pool": pool,
+            "doc_id": normalized_doc_id,
+            "doc_ids": (
+                list(normalized_doc_ids) if normalized_doc_ids is not None else None
+            ),
             # Clear prior grading selection while keeping accumulated_passages for cross-attempt grading.
             "accepted_passages": [],
             "missing_subtopics": [],
@@ -623,6 +646,12 @@ def make_rewrite_node(
             "retry_count": retry_count + 1,
             "accepted_passages": [],
             "abstained": False,
+            "doc_id": state.get("doc_id"),
+            "doc_ids": (
+                list(state["doc_ids"])
+                if state.get("doc_ids") is not None
+                else None
+            ),
             "node_latencies_ms": _append_latency(state, "rewrite_query", elapsed_ms),
         }
         if "user_id" in state and state["user_id"]:

@@ -19,11 +19,15 @@ from app.agent import (  # noqa: E402
     create_agent_workflow,
     create_initial_state,
 )
+from app.analysis import ContradictionFinding, ExtractedClaim  # noqa: E402
 from app.citations import (  # noqa: E402
     DEFAULT_ABSTENTION_ANSWER,
     CitationVerificationError,
     CitationVerifier,
+    StructuredCitationVerificationResult,
+    normalize_source_excerpt,
 )
+from pydantic import ValidationError  # noqa: E402
 from app.llm.base import BaseLLM  # noqa: E402
 from app.retrieval.dense import RetrievedPassage  # noqa: E402
 
@@ -290,6 +294,318 @@ class TestAgentCitationVerifierIntegration(unittest.TestCase):
             final_state["verification_report"]["removed_invalid_citations"],
             [2, 99],
         )
+
+
+def _trusted_claim(
+    *,
+    claim_id: str,
+    doc_id: str,
+    document_title: str | None = None,
+    chunk_id: str | None = None,
+    page: int = 2,
+    claim_text: str,
+    source_excerpt: str | None = None,
+    evidence_span: str | None = None,
+) -> ExtractedClaim:
+    return ExtractedClaim(
+        claim_id=claim_id,
+        doc_id=doc_id,
+        document_title=document_title or f"Paper for {doc_id}",
+        chunk_id=chunk_id or f"{doc_id}_p{page:04d}_c0001",
+        page=page,
+        claim_text=claim_text,
+        topic="Benchmark performance",
+        metric="EM",
+        dataset="Natural Questions",
+        setting="open-domain",
+        reported_value=None,
+        polarity="neutral",
+        evidence_span=evidence_span,
+        source_excerpt=source_excerpt or claim_text,
+    )
+
+
+def _finding_dict(
+    claim_a: ExtractedClaim,
+    claim_b: ExtractedClaim,
+    *,
+    finding_id: str = "cmp::verified_pair_1",
+    outcome: str = "contradiction",
+    category: str | None = "opposite_numerical",
+    explanation: str = "Claim A and Claim B report conflicting EM scores.",
+    setting_differences: str | None = None,
+    confidence: str = "high",
+    uncertainty_reason: str | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "finding_id": finding_id,
+        "outcome": outcome,
+        "category": category,
+        "claim_a_id": claim_a.claim_id,
+        "doc_a_id": claim_a.doc_id,
+        "doc_a_title": claim_a.document_title,
+        "chunk_a_id": claim_a.chunk_id,
+        "page_a": claim_a.page,
+        "claim_a_text": claim_a.claim_text,
+        "source_excerpt_a": claim_a.source_excerpt,
+        "evidence_span_a": claim_a.evidence_span,
+        "claim_b_id": claim_b.claim_id,
+        "doc_b_id": claim_b.doc_id,
+        "doc_b_title": claim_b.document_title,
+        "chunk_b_id": claim_b.chunk_id,
+        "page_b": claim_b.page,
+        "claim_b_text": claim_b.claim_text,
+        "source_excerpt_b": claim_b.source_excerpt,
+        "evidence_span_b": claim_b.evidence_span,
+        "explanation": explanation,
+        "setting_differences": setting_differences,
+        "confidence": confidence,
+        "uncertainty_reason": uncertainty_reason,
+    }
+    data.update(overrides)
+    return data
+
+
+class TestStructuredCitationVerification(unittest.TestCase):
+    """Offline Stage 11.3B tests for structured contradiction provenance verification."""
+
+    def setUp(self) -> None:
+        self.verifier = CitationVerifier()
+        self.claim_a = _trusted_claim(
+            claim_id="claim_a1",
+            doc_id="doc_alpha",
+            document_title="Paper Alpha",
+            chunk_id="alpha_p0002_c0001",
+            page=2,
+            claim_text="Method X achieved 88.4 EM on Natural Questions.",
+            source_excerpt="We evaluate Method X.\nMethod X achieved 88.4   EM on\tNatural Questions.",
+            evidence_span="Method X achieved 88.4   EM",
+        )
+        self.claim_b = _trusted_claim(
+            claim_id="claim_b1",
+            doc_id="doc_beta",
+            document_title="Paper Beta",
+            chunk_id="beta_p0005_c0003",
+            page=5,
+            claim_text="Method X scored 74.1 EM on Natural Questions.",
+            source_excerpt="In our runs, Method X scored 74.1 EM on Natural Questions.",
+            evidence_span="Method X scored 74.1 EM",
+        )
+        self.claim_c_no_span = _trusted_claim(
+            claim_id="claim_c1",
+            doc_id="doc_gamma",
+            document_title="Paper Gamma",
+            chunk_id="gamma_p0003_c0002",
+            page=3,
+            claim_text="Method X matches baseline recall on Natural Questions.",
+            source_excerpt="Method X matches baseline recall on Natural Questions.",
+            evidence_span=None,
+        )
+        self.trusted = [self.claim_a, self.claim_b, self.claim_c_no_span]
+
+    def test_valid_outcomes_preserve_distinct_semantics_and_provenance(self) -> None:
+        f_contra = ContradictionFinding.model_validate(
+            _finding_dict(self.claim_a, self.claim_b, finding_id="cmp::contra")
+        )
+        f_no_contra = ContradictionFinding.model_validate(
+            _finding_dict(
+                self.claim_a,
+                self.claim_c_no_span,
+                finding_id="cmp::no_contra",
+                outcome="no_contradiction",
+                category=None,
+                explanation="Method X recall statement aligns with EM findings.",
+            )
+        )
+        f_uncertain = ContradictionFinding.model_validate(
+            _finding_dict(
+                self.claim_b,
+                self.claim_c_no_span,
+                finding_id="cmp::uncertain",
+                outcome="uncertain",
+                category=None,
+                confidence="low",
+                explanation="Split parameters are underspecified.",
+                uncertainty_reason="Paper Gamma does not report exact split size.",
+            )
+        )
+        f_incomp = ContradictionFinding.model_validate(
+            _finding_dict(
+                self.claim_a,
+                self.claim_c_no_span,
+                finding_id="cmp::incomp",
+                outcome="incomparable",
+                category=None,
+                explanation="EM and recall measure distinct properties.",
+                setting_differences="Metrics differ: EM vs recall.",
+            )
+        )
+        f_insuff = ContradictionFinding.model_validate(
+            _finding_dict(
+                self.claim_b,
+                self.claim_c_no_span,
+                finding_id="cmp::insuff",
+                outcome="insufficient_evidence",
+                category=None,
+                explanation="Insufficient shared context.",
+            )
+        )
+
+        res = self.verifier.verify_contradictions(
+            [f_contra, f_no_contra, f_uncertain, f_incomp, f_insuff],
+            self.trusted,
+        )
+        self.assertIsInstance(res, StructuredCitationVerificationResult)
+        self.assertTrue(res.is_valid)
+        self.assertTrue(res.provenance_valid)
+        self.assertFalse(res.semantic_faithfulness_checked)
+        self.assertEqual(res.verified_finding_count, 5)
+        self.assertEqual(res.rejected_finding_count, 0)
+        self.assertEqual(res.rejection_reasons, [])
+        self.assertEqual(
+            [f.outcome for f in res.verified_findings],
+            ["contradiction", "no_contradiction", "uncertain", "incomparable", "insufficient_evidence"],
+        )
+
+    def test_provenance_mismatches_and_missing_claims_are_rejected(self) -> None:
+        mismatch_cases: list[tuple[str, dict[str, Any]]] = [
+            ("missing_claim_ref", {"claim_a_id": "nonexistent_claim"}),
+            ("wrong_doc_id", {"doc_a_id": "doc_tampered"}),
+            ("wrong_doc_title", {"doc_b_title": "Tampered Title"}),
+            ("wrong_chunk_id", {"chunk_a_id": "wrong_chunk"}),
+            ("wrong_page_int", {"page_b": 99}),
+            ("wrong_page_bool", {"page_a": True}),
+            ("modified_claim_text", {"claim_a_text": "Method X achieved 99.9 EM on Natural Questions."}),
+            ("modified_source_excerpt", {"source_excerpt_b": "In our runs, Method X scored 99.1 EM on Natural Questions."}),
+            ("modified_evidence_span", {"evidence_span_a": "Method X achieved 99.9 EM"}),
+            ("fabricated_evidence_span_when_none", _finding_dict(self.claim_a, self.claim_c_no_span, evidence_span_b="fabricated")),
+            ("dropped_evidence_span_when_present", {"evidence_span_b": None}),
+        ]
+
+        for label, patch in mismatch_cases:
+            with self.subTest(case=label):
+                bad = (
+                    patch
+                    if "finding_id" in patch
+                    else _finding_dict(self.claim_a, self.claim_b, **patch)
+                )
+                res = self.verifier.verify_contradictions([bad], self.trusted)
+                self.assertFalse(res.is_valid)
+                self.assertFalse(res.provenance_valid)
+                self.assertEqual(res.verified_finding_count, 0)
+                self.assertEqual(res.verified_findings, [])
+                self.assertEqual(res.rejected_finding_count, 1)
+                self.assertEqual(len(res.rejection_reasons), 1)
+
+    def test_structural_invariants_same_doc_same_chunk_duplicates_and_malformed(self) -> None:
+        # Same-document finding (even across different chunks)
+        same_doc_claim_2 = _trusted_claim(
+            claim_id="claim_a2",
+            doc_id="doc_alpha",
+            document_title="Paper Alpha",
+            chunk_id="alpha_p0004_c0009",
+            page=4,
+            claim_text="Method X failed ablation check.",
+        )
+        # Same-chunk finding (even across forged different doc_ids)
+        same_chunk_other_doc = _trusted_claim(
+            claim_id="claim_same_chunk_b",
+            doc_id="doc_delta",
+            document_title="Paper Delta",
+            chunk_id="alpha_p0002_c0001",
+            page=2,
+            claim_text="Method X scored lower.",
+        )
+        trusted_ext = [*self.trusted, same_doc_claim_2, same_chunk_other_doc]
+
+        structural_cases: list[tuple[str, Any]] = [
+            ("same_doc", _finding_dict(self.claim_a, same_doc_claim_2)),
+            ("same_chunk", _finding_dict(self.claim_a, same_chunk_other_doc)),
+            ("contradiction_missing_category", _finding_dict(self.claim_a, self.claim_b, outcome="contradiction", category=None)),
+            ("non_contradiction_with_category", _finding_dict(self.claim_a, self.claim_b, outcome="no_contradiction", category="opposite_numerical")),
+            ("unsupported_outcome", _finding_dict(self.claim_a, self.claim_b, outcome="partially_contradictory", category=None)),
+            ("unsupported_category", _finding_dict(self.claim_a, self.claim_b, outcome="contradiction", category="bogus_category")),
+            ("uncertain_missing_reason_none", _finding_dict(self.claim_a, self.claim_b, outcome="uncertain", category=None, uncertainty_reason=None)),
+            ("uncertain_missing_reason_blank", _finding_dict(self.claim_a, self.claim_b, outcome="uncertain", category=None, uncertainty_reason="   ")),
+            ("malformed_non_mapping", "not a structured finding"),
+            ("malformed_extra_field", _finding_dict(self.claim_a, self.claim_b, bogus_extra="nope")),
+        ]
+
+        for label, bad in structural_cases:
+            with self.subTest(case=label):
+                res = self.verifier.verify_contradictions([bad], trusted_ext)
+                self.assertFalse(res.is_valid)
+                self.assertEqual(res.verified_finding_count, 0)
+                self.assertEqual(res.verified_findings, [])
+                self.assertEqual(res.rejected_finding_count, 1)
+
+        # Duplicate finding IDs alongside one valid finding must reject duplicate & mark is_valid=False
+        valid_1 = _finding_dict(self.claim_a, self.claim_b, finding_id="cmp::dup_id")
+        dup_2 = _finding_dict(self.claim_a, self.claim_c_no_span, finding_id="cmp::dup_id", outcome="no_contradiction", category=None)
+        res_dup = self.verifier.verify_contradictions([valid_1, dup_2], trusted_ext)
+        self.assertFalse(res_dup.is_valid)
+        self.assertEqual(res_dup.verified_finding_count, 1)
+        self.assertEqual(res_dup.rejected_finding_count, 1)
+        self.assertIn("duplicate finding_id", res_dup.rejection_reasons[0])
+
+        # Mixed valid + invalid finding never silently drops invalid while reporting valid
+        tampered = _finding_dict(self.claim_b, self.claim_c_no_span, finding_id="cmp::bad_page", outcome="no_contradiction", category=None, page_a=999)
+        res_mixed = self.verifier.verify_contradictions([valid_1, tampered], trusted_ext)
+        self.assertFalse(res_mixed.is_valid)
+        self.assertEqual(res_mixed.verified_finding_count, 1)
+        self.assertEqual(res_mixed.rejected_finding_count, 1)
+        self.assertEqual([f.finding_id for f in res_mixed.verified_findings], ["cmp::dup_id"])
+
+        # Result schema rejects invalid=True when rejections exist
+        with self.assertRaises(ValidationError):
+            StructuredCitationVerificationResult(
+                is_valid=True,
+                verified_finding_count=0,
+                rejected_finding_count=1,
+                rejection_reasons=["Rejected item"],
+                verified_findings=[],
+            )
+
+        # Invalid top-level inputs raise CitationVerificationError
+        with self.assertRaises(CitationVerificationError):
+            self.verifier.verify_contradictions("bad_findings", self.trusted)  # type: ignore[arg-type]
+        with self.assertRaises(CitationVerificationError):
+            self.verifier.verify_contradictions([], "bad_claims")  # type: ignore[arg-type]
+
+    def test_source_excerpt_whitespace_normalization_and_strict_mismatch(self) -> None:
+        self.assertEqual(
+            normalize_source_excerpt("  First   line.\r\n\tSecond\t\tline.  "),
+            "First line. Second line.",
+        )
+
+        # Equivalent whitespace variations (spaces, tabs, newlines) pass and preserve trusted excerpt
+        spaced_excerpt = "We evaluate Method X.\n\t  Method X\r\n   achieved  88.4 EM on   Natural Questions. "
+        finding_ws = _finding_dict(
+            self.claim_a,
+            self.claim_b,
+            source_excerpt_a=spaced_excerpt,
+        )
+        res_ws = self.verifier.verify_contradictions([finding_ws], self.trusted)
+        self.assertTrue(res_ws.is_valid)
+        self.assertEqual(res_ws.verified_finding_count, 1)
+        self.assertEqual(res_ws.verified_findings[0].source_excerpt_a, self.claim_a.source_excerpt)
+        self.assertNotEqual(res_ws.verified_findings[0].source_excerpt_a, spaced_excerpt)
+
+        # Lexically similar / changed punctuation / changed text still rejected
+        for label, bad_excerpt in (
+            ("lexically_similar_paraphrase", "Method X evaluated: it achieved 88.4 EM on Natural Questions."),
+            ("missing_period", "We evaluate Method X Method X achieved 88.4 EM on Natural Questions."),
+            ("altered_value", "We evaluate Method X. Method X achieved 88.5 EM on Natural Questions."),
+        ):
+            with self.subTest(case=label):
+                res_bad = self.verifier.verify_contradictions(
+                    [_finding_dict(self.claim_a, self.claim_b, source_excerpt_a=bad_excerpt)],
+                    self.trusted,
+                )
+                self.assertFalse(res_bad.is_valid)
+                self.assertEqual(res_bad.verified_finding_count, 0)
+                self.assertEqual(res_bad.rejected_finding_count, 1)
 
 
 if __name__ == "__main__":

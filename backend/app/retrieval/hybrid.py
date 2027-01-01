@@ -13,6 +13,8 @@ from app.retrieval.bm25_index import BM25RetrievalError, BM25Retriever
 from app.retrieval.dense import DenseRetrievalError, DenseRetriever, RetrievedPassage
 from app.retrieval.tenant import (
     MissingTenantContextError,
+    filter_passages_by_document_selection,
+    normalize_document_filters,
     parse_tenant_user_id,
     validate_qdrant_filter,
 )
@@ -158,6 +160,7 @@ class HybridRetriever:
         candidate_k: int | None = None,
         rrf_k: int | None = None,
         doc_id: str | None = None,
+        doc_ids: Sequence[str] | None = None,
         query_filter: Any | None = None,
     ) -> list[RetrievedPassage]:
         """Retrieve and fuse tenant-isolated passages from BM25 and dense retrieval."""
@@ -180,14 +183,9 @@ class HybridRetriever:
         resolved_rrf_k = self.rrf_k if rrf_k is None else rrf_k
         resolved_rrf_k = _validate_positive_int(resolved_rrf_k, "rrf_k")
 
-        normalized_doc_id: str | None = None
-        if doc_id is not None:
-            if not isinstance(doc_id, str) or not doc_id.strip():
-                raise ValueError(
-                    "doc_id filter must be a non-empty string when provided."
-                )
-            normalized_doc_id = doc_id.strip()
-
+        normalized_doc_id, normalized_doc_ids = normalize_document_filters(
+            doc_id, doc_ids
+        )
         resolved_filter = validate_qdrant_filter(query_filter)
 
         try:
@@ -196,6 +194,8 @@ class HybridRetriever:
                 "top_k": resolved_candidate_k,
                 "doc_id": normalized_doc_id,
             }
+            if normalized_doc_ids is not None:
+                bm25_kwargs["doc_ids"] = list(normalized_doc_ids)
             if resolved_filter is not None:
                 bm25_kwargs["query_filter"] = resolved_filter
             bm25_results = self.bm25_retriever.retrieve(
@@ -220,6 +220,8 @@ class HybridRetriever:
                 "top_k": resolved_candidate_k,
                 "doc_id": normalized_doc_id,
             }
+            if normalized_doc_ids is not None:
+                dense_kwargs["doc_ids"] = list(normalized_doc_ids)
             if resolved_filter is not None:
                 dense_kwargs["query_filter"] = resolved_filter
             dense_results = self.dense_retriever.retrieve(
@@ -237,6 +239,17 @@ class HybridRetriever:
             raise HybridRetrievalError(
                 f"Unexpected dense retrieval failure during hybrid search: {exc}"
             ) from exc
+
+        bm25_results = filter_passages_by_document_selection(
+            bm25_results,
+            doc_id=normalized_doc_id,
+            doc_ids=normalized_doc_ids,
+        )
+        dense_results = filter_passages_by_document_selection(
+            dense_results,
+            doc_id=normalized_doc_id,
+            doc_ids=normalized_doc_ids,
+        )
 
         if not bm25_results and not dense_results:
             return []
@@ -256,6 +269,7 @@ class HybridRetriever:
         candidate_k: int | None = None,
         rrf_k: int | None = None,
         doc_id: str | None = None,
+        doc_ids: Sequence[str] | None = None,
         trusted_benchmark: bool = True,
     ) -> list[RetrievedPassage]:
         """Explicit internal benchmark hybrid retrieval without tenant filtering (CLI only)."""
@@ -277,21 +291,22 @@ class HybridRetriever:
             self.rrf_k if rrf_k is None else rrf_k, "rrf_k"
         )
 
-        normalized_doc_id: str | None = None
-        if doc_id is not None:
-            if not isinstance(doc_id, str) or not doc_id.strip():
-                raise ValueError(
-                    "doc_id filter must be a non-empty string when provided."
-                )
-            normalized_doc_id = doc_id.strip()
+        normalized_doc_id, normalized_doc_ids = normalize_document_filters(
+            doc_id, doc_ids
+        )
 
         try:
+            bm25_kwargs: dict[str, Any] = {
+                "top_k": resolved_candidate_k,
+                "doc_id": normalized_doc_id,
+                "trusted_benchmark": True,
+            }
+            if normalized_doc_ids is not None:
+                bm25_kwargs["doc_ids"] = list(normalized_doc_ids)
             bm25_results = self.bm25_retriever.retrieve_unrestricted_for_benchmark(
                 normalized_question,
                 db_session=db_session,
-                top_k=resolved_candidate_k,
-                doc_id=normalized_doc_id,
-                trusted_benchmark=True,
+                **bm25_kwargs,
             )
         except BM25RetrievalError as exc:
             raise HybridRetrievalError(
@@ -303,12 +318,17 @@ class HybridRetriever:
             ) from exc
 
         try:
+            dense_kwargs: dict[str, Any] = {
+                "top_k": resolved_candidate_k,
+                "doc_id": normalized_doc_id,
+                "trusted_benchmark": True,
+            }
+            if normalized_doc_ids is not None:
+                dense_kwargs["doc_ids"] = list(normalized_doc_ids)
             dense_results = self.dense_retriever.retrieve_unrestricted_for_benchmark(
                 normalized_question,
                 db_session=db_session,
-                top_k=resolved_candidate_k,
-                doc_id=normalized_doc_id,
-                trusted_benchmark=True,
+                **dense_kwargs,
             )
         except DenseRetrievalError as exc:
             raise HybridRetrievalError(
@@ -318,6 +338,17 @@ class HybridRetriever:
             raise HybridRetrievalError(
                 f"Unexpected dense retrieval failure during hybrid search: {exc}"
             ) from exc
+
+        bm25_results = filter_passages_by_document_selection(
+            bm25_results,
+            doc_id=normalized_doc_id,
+            doc_ids=normalized_doc_ids,
+        )
+        dense_results = filter_passages_by_document_selection(
+            dense_results,
+            doc_id=normalized_doc_id,
+            doc_ids=normalized_doc_ids,
+        )
 
         if not bm25_results and not dense_results:
             return []

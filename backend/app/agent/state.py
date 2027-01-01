@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from typing import Any, Literal, TypedDict
 
 from app.config import get_settings
 from app.retrieval.dense import RetrievedPassage
 from app.retrieval.dispatcher import RetrievalMethod
-from app.retrieval.tenant import MissingTenantContextError, parse_tenant_user_id
+from app.retrieval.tenant import (
+    MissingTenantContextError,
+    normalize_document_filters,
+    parse_tenant_user_id,
+)
 
 DEFAULT_MAX_RETRIES = 2
 DEFAULT_AGENT_METHOD = RetrievalMethod.HYBRID_RERANK.value
@@ -38,6 +43,7 @@ class AgentState(TypedDict, total=False):
     original_question: str
     current_query: str
     doc_id: str | None
+    doc_ids: list[str] | None
     retrieval_method: str
     top_k: int
     candidate_k: int
@@ -67,6 +73,7 @@ def _build_base_state(
     question: str,
     *,
     doc_id: str | None = None,
+    doc_ids: Sequence[str] | None = None,
     retrieval_method: RetrievalMethod | str = DEFAULT_AGENT_METHOD,
     top_k: int | None = None,
     candidate_k: int = DEFAULT_AGENT_CANDIDATE_K,
@@ -76,11 +83,9 @@ def _build_base_state(
         raise ValueError("question must be a non-empty string.")
     normalized_question = question.strip()
 
-    normalized_doc_id: str | None = None
-    if doc_id is not None:
-        if not isinstance(doc_id, str) or not doc_id.strip():
-            raise ValueError("doc_id must be a non-empty string when provided.")
-        normalized_doc_id = doc_id.strip()
+    normalized_doc_id, normalized_doc_ids = normalize_document_filters(
+        doc_id, doc_ids
+    )
 
     if isinstance(retrieval_method, RetrievalMethod):
         method_str = retrieval_method.value
@@ -105,6 +110,7 @@ def _build_base_state(
         "original_question": normalized_question,
         "current_query": normalized_question,
         "doc_id": normalized_doc_id,
+        "doc_ids": list(normalized_doc_ids) if normalized_doc_ids is not None else None,
         "retrieval_method": method_str,
         "top_k": resolved_top_k,
         "candidate_k": resolved_candidate_k,
@@ -132,6 +138,7 @@ def create_initial_state(
     *,
     user_id: uuid.UUID | str | None = None,
     doc_id: str | None = None,
+    doc_ids: Sequence[str] | None = None,
     retrieval_method: RetrievalMethod | str = DEFAULT_AGENT_METHOD,
     top_k: int | None = None,
     candidate_k: int = DEFAULT_AGENT_CANDIDATE_K,
@@ -142,6 +149,7 @@ def create_initial_state(
     state = _build_base_state(
         question,
         doc_id=doc_id,
+        doc_ids=doc_ids,
         retrieval_method=retrieval_method,
         top_k=top_k,
         candidate_k=candidate_k,
@@ -155,6 +163,7 @@ def create_benchmark_initial_state(
     question: str,
     *,
     doc_id: str | None = None,
+    doc_ids: Sequence[str] | None = None,
     retrieval_method: RetrievalMethod | str = DEFAULT_AGENT_METHOD,
     top_k: int | None = None,
     candidate_k: int = DEFAULT_AGENT_CANDIDATE_K,
@@ -169,6 +178,7 @@ def create_benchmark_initial_state(
     return _build_base_state(
         question,
         doc_id=doc_id,
+        doc_ids=doc_ids,
         retrieval_method=retrieval_method,
         top_k=top_k,
         candidate_k=candidate_k,

@@ -326,6 +326,7 @@ def create_message_endpoint(
             top_k=payload.top_k,
             candidate_k=payload.candidate_k,
             doc_id=payload.doc_id,
+            doc_ids=payload.doc_ids,
             max_retries=payload.max_retries,
             client_message_id=payload.client_message_id,
             retry_message_id=payload.retry_message_id,

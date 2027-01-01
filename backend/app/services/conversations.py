@@ -27,7 +27,11 @@ from app.db.models import Citation, Conversation, Document, DocumentChunk, Messa
 from app.llm.base import BaseLLM, LLMConfigurationError, LLMError
 from app.retrieval.dense import RetrievedPassage
 from app.retrieval.dispatcher import RetrievalDispatcher, RetrievalDispatcherError, RetrievalMethod
-from app.retrieval.tenant import document_access_filter, parse_tenant_user_id
+from app.retrieval.tenant import (
+    document_access_filter,
+    normalize_document_filters,
+    parse_tenant_user_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -902,6 +906,7 @@ def generate_conversation_turn(
     top_k: int | None = None,
     candidate_k: int | None = None,
     doc_id: str | None = None,
+    doc_ids: Sequence[str] | None = None,
     max_retries: int | None = None,
     history_window: int = DEFAULT_HISTORY_WINDOW,
     client_message_id: str | None = None,
@@ -920,6 +925,7 @@ def generate_conversation_turn(
     - Assistant message + verified citations are written in a single atomic transaction.
     """
     resolved_user_id = parse_tenant_user_id(user_id)
+    normalized_doc_id, normalized_doc_ids = normalize_document_filters(doc_id, doc_ids)
     normalized_client_id = _normalize_client_message_id(client_message_id)
 
     # 1. Verify ownership and handle optional idempotent replay/retry BEFORE persisting.
@@ -1141,7 +1147,12 @@ def generate_conversation_turn(
             create_initial_state(
                 contextual_question,
                 user_id=resolved_user_id,
-                doc_id=doc_id,
+                doc_id=normalized_doc_id,
+                doc_ids=(
+                    list(normalized_doc_ids)
+                    if normalized_doc_ids is not None
+                    else None
+                ),
                 retrieval_method=RetrievalMethod.HYBRID_RERANK.value,
                 top_k=resolved_top_k,
                 candidate_k=resolved_candidate_k,

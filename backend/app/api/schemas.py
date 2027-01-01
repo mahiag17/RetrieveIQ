@@ -6,9 +6,10 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from app.config import get_settings
+from app.retrieval.tenant import MAX_SELECTED_DOC_IDS, normalize_doc_ids_filter
 
 
 class ErrorResponse(BaseModel):
@@ -262,6 +263,13 @@ class MessageCreateRequest(BaseModel):
         max_length=128,
         description="Optional document identifier filter.",
     )
+    doc_ids: list[str] | None = Field(
+        default=None,
+        description=(
+            f"Optional list of 1–{MAX_SELECTED_DOC_IDS} unique document identifiers "
+            "to restrict retrieval."
+        ),
+    )
     max_retries: int | None = Field(
         default=None,
         ge=0,
@@ -313,6 +321,25 @@ class MessageCreateRequest(BaseModel):
         if not stripped:
             raise ValueError("Optional string identifier must not be empty when provided.")
         return stripped
+
+    @field_validator("doc_ids")
+    @classmethod
+    def _validate_msg_doc_ids(cls, value: list[str] | None) -> list[str] | None:
+        normalized = normalize_doc_ids_filter(value, max_docs=MAX_SELECTED_DOC_IDS)
+        if normalized is None:
+            return None
+        for item in normalized:
+            if len(item) > 128:
+                raise ValueError(
+                    "Each doc_ids entry must be at most 128 characters long."
+                )
+        return list(normalized)
+
+    @model_validator(mode="after")
+    def _validate_mutually_exclusive_doc_filters(self) -> "MessageCreateRequest":
+        if self.doc_id is not None and self.doc_ids is not None:
+            raise ValueError("Specify either doc_id or doc_ids, not both.")
+        return self
 
 
 class MessageResponse(BaseModel):

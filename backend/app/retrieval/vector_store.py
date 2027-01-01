@@ -14,6 +14,7 @@ from qdrant_client.http import models as qmodels
 from app.config import get_settings
 from app.retrieval.tenant import (
     MissingTenantContextError,
+    normalize_document_filters,
     parse_tenant_user_id,
     validate_qdrant_filter,
 )
@@ -402,7 +403,8 @@ class QdrantVectorStore:
         top_k: int,
         doc_id: str | None,
         query_filter: qmodels.Filter | None,
-    ) -> tuple[NDArray[np.float32], str | None]:
+        doc_ids: Sequence[str] | None = None,
+    ) -> tuple[NDArray[np.float32], str | None, tuple[str, ...] | None]:
         if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k <= 0:
             raise ValueError(f"top_k must be a positive integer, got {top_k!r}.")
 
@@ -414,15 +416,38 @@ class QdrantVectorStore:
         if not np.isfinite(vector).all():
             raise ValueError("query_vector must contain only finite numeric values.")
 
-        normalized_doc_id: str | None = None
-        if doc_id is not None:
-            if not isinstance(doc_id, str) or not doc_id.strip():
-                raise ValueError("doc_id filter must be a non-empty string.")
-            normalized_doc_id = doc_id.strip()
+        normalized_doc_id, normalized_doc_ids = normalize_document_filters(
+            doc_id, doc_ids
+        )
 
         if query_filter is not None:
             validate_qdrant_filter(query_filter)
-        return vector, normalized_doc_id
+        return vector, normalized_doc_id, normalized_doc_ids
+
+    @staticmethod
+    def _append_doc_conditions(
+        must_conditions: list[qmodels.Condition],
+        *,
+        normalized_doc_id: str | None,
+        normalized_doc_ids: tuple[str, ...] | None,
+    ) -> set[str] | None:
+        if normalized_doc_id is not None:
+            must_conditions.append(
+                qmodels.FieldCondition(
+                    key="doc_id",
+                    match=qmodels.MatchValue(value=normalized_doc_id),
+                )
+            )
+            return {normalized_doc_id}
+        if normalized_doc_ids is not None:
+            must_conditions.append(
+                qmodels.FieldCondition(
+                    key="doc_id",
+                    match=qmodels.MatchAny(any=list(normalized_doc_ids)),
+                )
+            )
+            return set(normalized_doc_ids)
+        return None
 
     def _execute_query_points(
         self,
@@ -432,6 +457,7 @@ class QdrantVectorStore:
         *,
         authorized_user_id: str | None = None,
         require_shared_only: bool = False,
+        allowed_doc_ids: set[str] | None = None,
     ) -> list[SearchResult]:
         try:
             response = self.client.query_points(
@@ -461,10 +487,13 @@ class QdrantVectorStore:
                 continue
             if require_shared_only and not _is_payload_shared(payload):
                 continue
+            hit_doc_id = str(payload["doc_id"])
+            if allowed_doc_ids is not None and hit_doc_id not in allowed_doc_ids:
+                continue
             results.append(
                 {
                     "chunk_id": str(payload["chunk_id"]),
-                    "doc_id": str(payload["doc_id"]),
+                    "doc_id": hit_doc_id,
                     "page": int(payload["page"]),
                     "score": float(hit.score),
                 }
@@ -478,26 +507,25 @@ class QdrantVectorStore:
         doc_id: str | None = None,
         *,
         user_id: uuid.UUID | str | None = None,
+        doc_ids: Sequence[str] | None = None,
         query_filter: qmodels.Filter | None = None,
     ) -> list[SearchResult]:
         """Search Qdrant enforcing ``user_id == <uid> OR is_shared == True``.
 
-        Additional ``doc_id`` or ``query_filter`` conditions are composed using
-        logical ``AND`` and cannot replace or weaken the mandatory tenant filter.
+        Additional ``doc_id``, ``doc_ids``, or ``query_filter`` conditions are composed
+        using logical ``AND`` and cannot replace or weaken the mandatory tenant filter.
         """
         resolved_uid = str(parse_tenant_user_id(user_id))
-        vector, normalized_doc_id = self._validate_search_inputs(
-            query_vector, top_k, doc_id, query_filter
+        vector, normalized_doc_id, normalized_doc_ids = self._validate_search_inputs(
+            query_vector, top_k, doc_id, query_filter, doc_ids=doc_ids
         )
 
         must_conditions: list[qmodels.Condition] = [build_tenant_filter(resolved_uid)]
-        if normalized_doc_id is not None:
-            must_conditions.append(
-                qmodels.FieldCondition(
-                    key="doc_id",
-                    match=qmodels.MatchValue(value=normalized_doc_id),
-                )
-            )
+        allowed_doc_ids = self._append_doc_conditions(
+            must_conditions,
+            normalized_doc_id=normalized_doc_id,
+            normalized_doc_ids=normalized_doc_ids,
+        )
         if query_filter is not None:
             must_conditions.append(query_filter)
 
@@ -506,6 +534,7 @@ class QdrantVectorStore:
             top_k,
             qmodels.Filter(must=must_conditions),
             authorized_user_id=resolved_uid,
+            allowed_doc_ids=allowed_doc_ids,
         )
 
     def search_shared(
@@ -514,11 +543,12 @@ class QdrantVectorStore:
         top_k: int = 5,
         doc_id: str | None = None,
         *,
+        doc_ids: Sequence[str] | None = None,
         query_filter: qmodels.Filter | None = None,
     ) -> list[SearchResult]:
         """Search Qdrant strictly over shared benchmark documents (``is_shared == True``)."""
-        vector, normalized_doc_id = self._validate_search_inputs(
-            query_vector, top_k, doc_id, query_filter
+        vector, normalized_doc_id, normalized_doc_ids = self._validate_search_inputs(
+            query_vector, top_k, doc_id, query_filter, doc_ids=doc_ids
         )
 
         must_conditions: list[qmodels.Condition] = [
@@ -527,13 +557,11 @@ class QdrantVectorStore:
                 match=qmodels.MatchValue(value=True),
             )
         ]
-        if normalized_doc_id is not None:
-            must_conditions.append(
-                qmodels.FieldCondition(
-                    key="doc_id",
-                    match=qmodels.MatchValue(value=normalized_doc_id),
-                )
-            )
+        allowed_doc_ids = self._append_doc_conditions(
+            must_conditions,
+            normalized_doc_id=normalized_doc_id,
+            normalized_doc_ids=normalized_doc_ids,
+        )
         if query_filter is not None:
             must_conditions.append(query_filter)
 
@@ -542,6 +570,7 @@ class QdrantVectorStore:
             top_k,
             qmodels.Filter(must=must_conditions),
             require_shared_only=True,
+            allowed_doc_ids=allowed_doc_ids,
         )
 
     def search_benchmark_unrestricted(
@@ -550,6 +579,7 @@ class QdrantVectorStore:
         top_k: int = 5,
         doc_id: str | None = None,
         *,
+        doc_ids: Sequence[str] | None = None,
         trusted_benchmark: bool = True,
     ) -> list[SearchResult]:
         """Explicit internal benchmark search without user scoping (trusted CLI use only)."""
@@ -557,20 +587,22 @@ class QdrantVectorStore:
             raise MissingTenantContextError(
                 "search_benchmark_unrestricted requires trusted_benchmark=True."
             )
-        vector, normalized_doc_id = self._validate_search_inputs(
-            query_vector, top_k, doc_id, None
+        vector, normalized_doc_id, normalized_doc_ids = self._validate_search_inputs(
+            query_vector, top_k, doc_id, None, doc_ids=doc_ids
         )
-        query_filter: qmodels.Filter | None = None
-        if normalized_doc_id is not None:
-            query_filter = qmodels.Filter(
-                must=[
-                    qmodels.FieldCondition(
-                        key="doc_id",
-                        match=qmodels.MatchValue(value=normalized_doc_id),
-                    )
-                ]
-            )
-        return self._execute_query_points(vector, top_k, query_filter)
+        must_conditions: list[qmodels.Condition] = []
+        allowed_doc_ids = self._append_doc_conditions(
+            must_conditions,
+            normalized_doc_id=normalized_doc_id,
+            normalized_doc_ids=normalized_doc_ids,
+        )
+        query_filter = qmodels.Filter(must=must_conditions) if must_conditions else None
+        return self._execute_query_points(
+            vector,
+            top_k,
+            query_filter,
+            allowed_doc_ids=allowed_doc_ids,
+        )
 
     def delete_by_doc_id(self, doc_id: str) -> None:
         """Delete all vectors belonging to the specified ``doc_id``."""

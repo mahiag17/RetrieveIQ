@@ -6,7 +6,7 @@ import re
 import threading
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +23,7 @@ from app.retrieval.tenant import (
     MissingTenantContextError,
     document_access_filter,
     matches_qdrant_filter,
+    normalize_document_filters,
     parse_tenant_user_id,
     validate_qdrant_filter,
 )
@@ -344,6 +345,7 @@ class BM25Retriever:
         scope_key: _ScopeKey,
         top_k: int | None,
         doc_id: str | None,
+        doc_ids: Sequence[str] | None = None,
         auto_refresh: bool,
         query_filter: Any | None = None,
     ) -> list[RetrievedPassage]:
@@ -354,11 +356,12 @@ class BM25Retriever:
         if isinstance(resolved_top_k, bool) or not isinstance(resolved_top_k, int) or resolved_top_k <= 0:
             raise ValueError(f"top_k must be a positive integer, got {resolved_top_k!r}.")
 
-        normalized_doc_id: str | None = None
-        if doc_id is not None:
-            if not isinstance(doc_id, str) or not doc_id.strip():
-                raise ValueError("doc_id filter must be a non-empty string when provided.")
-            normalized_doc_id = doc_id.strip()
+        normalized_doc_id, normalized_doc_ids = normalize_document_filters(
+            doc_id, doc_ids
+        )
+        allowed_doc_ids = (
+            set(normalized_doc_ids) if normalized_doc_ids is not None else None
+        )
 
         resolved_filter = validate_qdrant_filter(query_filter)
 
@@ -383,6 +386,8 @@ class BM25Retriever:
             candidate_indices: list[int] = []
             for idx, entry in enumerate(entries):
                 if normalized_doc_id is not None and entry.doc_id != normalized_doc_id:
+                    continue
+                if allowed_doc_ids is not None and entry.doc_id not in allowed_doc_ids:
                     continue
                 if resolved_filter is not None:
                     entry_payload = {
@@ -436,6 +441,7 @@ class BM25Retriever:
         user_id: uuid.UUID | str | None = None,
         top_k: int | None = None,
         doc_id: str | None = None,
+        doc_ids: Sequence[str] | None = None,
         auto_refresh: bool = True,
         query_filter: Any | None = None,
     ) -> list[RetrievedPassage]:
@@ -447,6 +453,7 @@ class BM25Retriever:
             scope_key=scope,
             top_k=top_k,
             doc_id=doc_id,
+            doc_ids=doc_ids,
             auto_refresh=auto_refresh,
             query_filter=query_filter,
         )
@@ -458,6 +465,7 @@ class BM25Retriever:
         *,
         top_k: int | None = None,
         doc_id: str | None = None,
+        doc_ids: Sequence[str] | None = None,
         auto_refresh: bool = True,
         trusted_benchmark: bool = True,
     ) -> list[RetrievedPassage]:
@@ -472,5 +480,6 @@ class BM25Retriever:
             scope_key=_BENCHMARK_SCOPE,
             top_k=top_k,
             doc_id=doc_id,
+            doc_ids=doc_ids,
             auto_refresh=auto_refresh,
         )
