@@ -475,7 +475,7 @@ describe("Stage 10.6 Frontend Authentication Flows", () => {
     await user.type(screen.getByLabelText(/password/i), "BobPass123!");
     await user.click(screen.getByRole("button", { name: /^sign in$/i }));
 
-    const docsLink = await screen.findByRole("link", { name: /documents/i });
+    const docsLink = await screen.findByRole("link", { name: /^documents$/i });
     await user.click(docsLink);
 
     expect(await screen.findByText("Bob Private Document")).toBeInTheDocument();

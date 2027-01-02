@@ -16,6 +16,9 @@ const ChatPage = lazy(() =>
 const UploadPage = lazy(() =>
   import("@/pages/UploadPage").then((m) => ({ default: m.UploadPage })),
 );
+const ComparePage = lazy(() =>
+  import("@/pages/ComparePage").then((m) => ({ default: m.ComparePage })),
+);
 const EvaluationsPage = lazy(() =>
   import("@/pages/EvaluationsPage").then((m) => ({
     default: m.EvaluationsPage,
@@ -48,6 +51,7 @@ export function AppRoutes() {
         <Route element={<ProtectedRoute />}>
           <Route path="/" element={<Navigate to="/chat" replace />} />
           <Route path="/chat" element={<ChatPage />} />
+          <Route path="/compare" element={<ComparePage />} />
           <Route path="/documents" element={<UploadPage />} />
           <Route path="/evaluations" element={<EvaluationsPage />} />
           <Route path="/evaluations/:runId" element={<EvaluationDetailPage />} />

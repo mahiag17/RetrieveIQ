@@ -150,6 +150,23 @@ describe("AppRoutes", () => {
     ).toBeInTheDocument();
   });
 
+  it("redirects unauthenticated users from /compare to /login and renders ComparePage when authenticated", async () => {
+    const unauth = renderWithAuth(["/compare"]);
+    expect(
+      await screen.findByRole("heading", { name: /sign in to retrieveiq/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Select Documents (2–5)")).not.toBeInTheDocument();
+    unauth.unmount();
+
+    renderWithAuth(["/compare"], { initialToken: "runtime-token" });
+    expect(
+      await screen.findByText("Select Documents (2–5)"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("link", { name: /compare documents/i }),
+    ).toHaveAttribute("href", "/compare");
+  });
+
   it("renders Evaluation detail route at /evaluations/:runId when authenticated", async () => {
     const summary: EvaluationSummary = {
       id: "e3fc848a-7be7-47c3-a09f-e985631a8386",

@@ -14,6 +14,7 @@ export interface DocumentUploadResponse {
   filename: string;
   page_count: number;
   status: DocumentStatus;
+  is_shared?: boolean;
   message: string;
   created_at: string;
 }
@@ -24,6 +25,7 @@ export interface DocumentSummary {
   filename: string;
   page_count: number;
   status: DocumentStatus;
+  is_shared?: boolean;
   chunk_count: number;
   created_at: string;
 }
@@ -39,9 +41,10 @@ export interface DocumentDetailResponse {
   doc_id: string;
   title: string;
   filename: string;
-  file_path: string;
+  file_path?: string;
   page_count: number;
   status: DocumentStatus;
+  is_shared?: boolean;
   chunk_count: number;
   error_message: string | null;
   created_at: string;
@@ -50,6 +53,7 @@ export interface DocumentDetailResponse {
 export interface DocumentStatusResponse {
   doc_id: string;
   status: DocumentStatus;
+  is_shared?: boolean;
   page_count: number;
   chunk_count: number;
   error_message: string | null;

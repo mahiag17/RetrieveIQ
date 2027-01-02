@@ -2,6 +2,7 @@ import {
   BarChart3,
   BookOpenCheck,
   FileText,
+  GitCompareArrows,
   MessageSquare,
   PanelLeftClose,
   PanelLeftOpen,
@@ -24,6 +25,12 @@ const NAV_ITEMS = [
     label: "Chat",
     icon: MessageSquare,
     description: "Cited research Q&A",
+  },
+  {
+    to: "/compare",
+    label: "Compare Documents",
+    icon: GitCompareArrows,
+    description: "Cross-paper analysis",
   },
   {
     to: "/documents",
