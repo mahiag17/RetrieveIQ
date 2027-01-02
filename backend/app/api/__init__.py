@@ -1,6 +1,7 @@
 """FastAPI API routers and schemas for RetrieveIQ."""
 
 from app.api.chat import router as chat_router
+from app.api.comparisons import router as comparisons_router
 from app.api.conversations import router as conversations_router
 from app.api.documents import router as documents_router
 from app.api.evaluations import router as evaluations_router
@@ -8,11 +9,17 @@ from app.api.schemas import (
     ChatRequest,
     ChatResponse,
     CitationResponse,
+    ComparedDocumentSummary,
+    ComparisonCountsResponse,
+    ComparisonExtractedClaimResponse,
+    ComparisonFindingResponse,
     ConversationCreateRequest,
     ConversationDeleteResponse,
     ConversationListResponse,
     ConversationResponse,
     ConversationTurnResponse,
+    DocumentCompareRequest,
+    DocumentCompareResponse,
     DocumentDeleteResponse,
     DocumentDetailResponse,
     DocumentListResponse,
@@ -38,11 +45,17 @@ __all__ = [
     "ChatRequest",
     "ChatResponse",
     "CitationResponse",
+    "ComparedDocumentSummary",
+    "ComparisonCountsResponse",
+    "ComparisonExtractedClaimResponse",
+    "ComparisonFindingResponse",
     "ConversationCreateRequest",
     "ConversationDeleteResponse",
     "ConversationListResponse",
     "ConversationResponse",
     "ConversationTurnResponse",
+    "DocumentCompareRequest",
+    "DocumentCompareResponse",
     "DocumentDeleteResponse",
     "DocumentDetailResponse",
     "DocumentListResponse",
@@ -63,6 +76,7 @@ __all__ = [
     "Phase6MethodSummaryResponse",
     "Phase7PipelineSummaryResponse",
     "chat_router",
+    "comparisons_router",
     "conversations_router",
     "documents_router",
     "evaluations_router",

@@ -27,6 +27,8 @@ from app.retrieval.hybrid import (
 from app.retrieval.multi_doc import (
     DEFAULT_MULTI_DOC_METHOD,
     DEFAULT_TOP_K_PER_DOC,
+    MAX_CANDIDATE_K,
+    MAX_TOTAL_PASSAGES,
     MIN_MULTI_DOC_SELECTION,
     BalancedPassage,
     InvalidDocumentSelectionError,
@@ -96,7 +98,9 @@ __all__ = [
     "HybridRetriever",
     "IncompatibleCollectionError",
     "InvalidDocumentSelectionError",
+    "MAX_CANDIDATE_K",
     "MAX_SELECTED_DOC_IDS",
+    "MAX_TOTAL_PASSAGES",
     "MIN_MULTI_DOC_SELECTION",
     "MissingTenantContextError",
     "MultiDocNotFoundError",

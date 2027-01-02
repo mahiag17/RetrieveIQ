@@ -961,7 +961,7 @@ def _is_claim_supported_by_passage(
                 )
 
     for num in _extract_numbers(claim_text):
-        if ("." in num or len(num) >= 2) and num not in passage_numbers:
+        if num not in passage_numbers:
             return (
                 False,
                 f"Numeric value {num!r} in claim_text is not present in the source passage.",

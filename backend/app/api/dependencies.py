@@ -13,6 +13,11 @@ from sqlalchemy.orm import Session
 
 from app.agent.grader import BaseEvidenceGrader, GeminiEvidenceGrader
 from app.agent.rewriter import BaseQueryRewriter, GeminiQueryRewriter
+from app.analysis.claims import BaseClaimExtractor, GeminiClaimExtractor
+from app.analysis.contradictions import (
+    BaseContradictionDetector,
+    GeminiContradictionDetector,
+)
 from app.auth.jwt import TokenConfigurationError, TokenValidationError, decode_access_token
 from app.citations.verifier import CitationVerifier
 from app.config import Settings, get_settings
@@ -114,6 +119,18 @@ def get_query_rewriter() -> BaseQueryRewriter:
 def get_citation_verifier() -> CitationVerifier:
     """Return a shared CitationVerifier dependency."""
     return CitationVerifier()
+
+
+@lru_cache
+def get_claim_extractor() -> BaseClaimExtractor:
+    """Return a shared GeminiClaimExtractor dependency."""
+    return GeminiClaimExtractor()
+
+
+@lru_cache
+def get_contradiction_detector() -> BaseContradictionDetector:
+    """Return a shared GeminiContradictionDetector dependency."""
+    return GeminiContradictionDetector(verifier=get_citation_verifier())
 
 
 _bearer_scheme = HTTPBearer(auto_error=False)

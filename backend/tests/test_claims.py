@@ -965,6 +965,97 @@ class TestStage112ClaimExtraction(unittest.TestCase):
         self.assertEqual(len(res_para.claims), 1)
         self.assertEqual(res_para.rejected_count, 0)
 
+    def test_single_digit_and_decimal_numeric_grounding_with_paraphrase(self) -> None:
+        heads_passage = _make_passage(
+            chunk_id="attention_p0004_c0001_cccc",
+            doc_id="attention_is_all_you_need",
+            document_title="Attention Is All You Need",
+            page=4,
+            text="Multi-head attention employs 8 parallel attention layers, or heads, in the Transformer.",
+        )
+
+        # 1) Source contains 8; claim says 9 (reported_value=None) -> rejected
+        wrong_single_digit = {
+            "claims": [
+                {
+                    "doc_id": "attention_is_all_you_need",
+                    "document_title": "Attention Is All You Need",
+                    "chunk_id": "attention_p0004_c0001_cccc",
+                    "page": 4,
+                    "claim_text": "Multi-head attention employs 9 parallel attention heads in the Transformer.",
+                    "topic": "Multi-head attention heads",
+                    "reported_value": None,
+                }
+            ]
+        }
+        res_bad_digit = GeminiClaimExtractor(
+            text_generator=lambda **_kw: json.dumps(wrong_single_digit)
+        ).extract([heads_passage])
+        self.assertEqual(res_bad_digit.claims, [])
+        self.assertEqual(res_bad_digit.rejected_count, 1)
+        self.assertIn("'9'", res_bad_digit.rejection_reasons[0])
+
+        # 2) Source contains 8; claim says 8 (reported_value=None) -> accepted
+        exact_single_digit = {
+            "claims": [
+                {
+                    "doc_id": "attention_is_all_you_need",
+                    "document_title": "Attention Is All You Need",
+                    "chunk_id": "attention_p0004_c0001_cccc",
+                    "page": 4,
+                    "claim_text": "Multi-head attention employs 8 parallel attention heads in the Transformer.",
+                    "topic": "Multi-head attention heads",
+                    "reported_value": None,
+                }
+            ]
+        }
+        res_ok_digit = GeminiClaimExtractor(
+            text_generator=lambda **_kw: json.dumps(exact_single_digit)
+        ).extract([heads_passage])
+        self.assertEqual(len(res_ok_digit.claims), 1)
+        self.assertEqual(res_ok_digit.rejected_count, 0)
+
+        # 3) Existing decimal mismatch remains rejected
+        decimal_mismatch = {
+            "claims": [
+                {
+                    "doc_id": "attention_is_all_you_need",
+                    "document_title": "Attention Is All You Need",
+                    "chunk_id": "attention_p0001_c0000_aaaa",
+                    "page": 1,
+                    "claim_text": "The Transformer model achieves 29.4 BLEU on WMT 2014 English-to-German.",
+                    "topic": "WMT 2014 translation",
+                    "reported_value": None,
+                }
+            ]
+        }
+        res_bad_decimal = GeminiClaimExtractor(
+            text_generator=lambda **_kw: json.dumps(decimal_mismatch)
+        ).extract([self.attn_passage])
+        self.assertEqual(res_bad_decimal.claims, [])
+        self.assertEqual(res_bad_decimal.rejected_count, 1)
+        self.assertIn("'29.4'", res_bad_decimal.rejection_reasons[0])
+
+        # 4) Legitimate paraphrasing preserving grounded single-digit value -> accepted
+        paraphrased_heads = {
+            "claims": [
+                {
+                    "doc_id": "attention_is_all_you_need",
+                    "document_title": "Attention Is All You Need",
+                    "chunk_id": "attention_p0004_c0001_cccc",
+                    "page": 4,
+                    "claim_text": "The Transformer utilizes 8 parallel attention heads for multi-head attention.",
+                    "topic": "Multi-head attention heads",
+                    "reported_value": None,
+                }
+            ]
+        }
+        res_para_heads = GeminiClaimExtractor(
+            text_generator=lambda **_kw: json.dumps(paraphrased_heads)
+        ).extract([heads_passage])
+        self.assertEqual(len(res_para_heads.claims), 1)
+        self.assertEqual(res_para_heads.rejected_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

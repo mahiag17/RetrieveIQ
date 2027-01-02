@@ -31,6 +31,10 @@ from app.retrieval.tenant import (
 DEFAULT_MULTI_DOC_METHOD = RetrievalMethod.HYBRID_RERANK
 DEFAULT_TOP_K_PER_DOC = 4
 MIN_MULTI_DOC_SELECTION = 2
+MIN_CANDIDATE_K = 1
+MAX_CANDIDATE_K = 50
+MIN_TOTAL_PASSAGES = 2
+MAX_TOTAL_PASSAGES = 25
 
 
 class MultiDocRetrievalError(RuntimeError):
@@ -81,11 +85,16 @@ def _validate_positive_bounded_int(
     value: Any,
     name: str,
     *,
+    min_value: int = 1,
     max_value: int | None = None,
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise InvalidDocumentSelectionError(
             f"{name} must be a positive integer, got {value!r}."
+        )
+    if value < min_value:
+        raise InvalidDocumentSelectionError(
+            f"{name} ({value}) must be at least {min_value}."
         )
     if max_value is not None and value > max_value:
         raise InvalidDocumentSelectionError(
@@ -215,15 +224,26 @@ def retrieve_balanced_by_documents(
     resolved_top_k_per_doc = _validate_positive_bounded_int(
         top_k_per_doc,
         "top_k_per_doc",
+        min_value=1,
         max_value=max_per_doc,
     )
     resolved_candidate_k = (
-        _validate_positive_bounded_int(candidate_k, "candidate_k")
+        _validate_positive_bounded_int(
+            candidate_k,
+            "candidate_k",
+            min_value=MIN_CANDIDATE_K,
+            max_value=MAX_CANDIDATE_K,
+        )
         if candidate_k is not None
         else None
     )
     resolved_max_total = (
-        _validate_positive_bounded_int(max_total_passages, "max_total_passages")
+        _validate_positive_bounded_int(
+            max_total_passages,
+            "max_total_passages",
+            min_value=MIN_TOTAL_PASSAGES,
+            max_value=MAX_TOTAL_PASSAGES,
+        )
         if max_total_passages is not None
         else None
     )
@@ -235,6 +255,11 @@ def retrieve_balanced_by_documents(
         doc_ids=doc_ids,
     )
     ordered_doc_ids = [doc["doc_id"] for doc in validated_docs]
+    if resolved_max_total is not None and resolved_max_total < len(ordered_doc_ids):
+        raise InvalidDocumentSelectionError(
+            f"max_total_passages ({resolved_max_total}) must be at least the number of "
+            f"selected documents ({len(ordered_doc_ids)}) to allow balanced retrieval."
+        )
 
     passages_by_doc: dict[str, list[BalancedPassage]] = {}
     seen_global_chunks: set[str] = set()

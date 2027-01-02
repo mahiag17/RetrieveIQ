@@ -8,7 +8,22 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from app.analysis.claims import ClaimPolarity  # noqa: E402
+from app.analysis.contradictions import (  # noqa: E402
+    ComparisonOutcome,
+    ConfidenceLevel,
+    ContradictionCategory,
+    DEFAULT_MAX_CANDIDATE_PAIRS,
+    MAX_ALLOWED_CANDIDATE_PAIRS,
+)
 from app.config import get_settings
+from app.retrieval.multi_doc import (
+    DEFAULT_TOP_K_PER_DOC,
+    MAX_CANDIDATE_K,
+    MAX_TOTAL_PASSAGES,
+    MIN_MULTI_DOC_SELECTION,
+    MIN_TOTAL_PASSAGES,
+)
 from app.retrieval.tenant import MAX_SELECTED_DOC_IDS, normalize_doc_ids_filter
 
 
@@ -16,6 +31,22 @@ class ErrorResponse(BaseModel):
     """Standard JSON error payload returned by RetrieveIQ HTTP endpoints."""
 
     detail: str
+
+
+class ValidationErrorDetailItem(BaseModel):
+    """Single validation failure item matching FastAPI's HTTP 422 response."""
+
+    loc: list[str | int]
+    msg: str
+    type: str
+    input: Any = None
+    ctx: dict[str, Any] | None = None
+
+
+class HTTPValidationErrorResponse(BaseModel):
+    """HTTP 422 validation error response matching FastAPI's RequestValidationError payload."""
+
+    detail: list[ValidationErrorDetailItem]
 
 
 class ChatRequest(BaseModel):
@@ -582,3 +613,287 @@ class AuthTokenResponse(BaseModel):
     token_type: Literal["bearer"] = "bearer"
     expires_in: int = Field(..., ge=1)
     user: UserPublicResponse
+
+
+ComparisonVerificationStatus = Literal[
+    "verified",
+    "partially_verified",
+    "rejected",
+    "not_applicable",
+]
+
+
+class DocumentCompareRequest(BaseModel):
+    """Request payload for POST /documents/compare."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_ids: list[str] = Field(
+        ...,
+        description=(
+            f"List of {MIN_MULTI_DOC_SELECTION}–{MAX_SELECTED_DOC_IDS} distinct "
+            "completed document IDs to compare."
+        ),
+    )
+    focus_topic: str | None = Field(
+        default=None,
+        max_length=300,
+        description="Optional research question or topic to focus claim extraction and comparison.",
+    )
+    top_k_per_doc: int = Field(
+        default=DEFAULT_TOP_K_PER_DOC,
+        ge=1,
+        description="Maximum balanced passages retrieved per selected document.",
+    )
+    candidate_k: int | None = Field(
+        default=None,
+        ge=1,
+        le=MAX_CANDIDATE_K,
+        description=f"Optional hybrid candidate pool size (1–{MAX_CANDIDATE_K}).",
+    )
+    max_total_passages: int | None = Field(
+        default=None,
+        ge=MIN_TOTAL_PASSAGES,
+        le=MAX_TOTAL_PASSAGES,
+        description=(
+            f"Optional total passage cap ({MIN_TOTAL_PASSAGES}–{MAX_TOTAL_PASSAGES}, "
+            "must be >= selected document count)."
+        ),
+    )
+    max_candidate_pairs: int = Field(
+        default=DEFAULT_MAX_CANDIDATE_PAIRS,
+        ge=1,
+        le=MAX_ALLOWED_CANDIDATE_PAIRS,
+        description=f"Maximum candidate claim pairs evaluated by detector (1–{MAX_ALLOWED_CANDIDATE_PAIRS}).",
+    )
+
+    @field_validator(
+        "top_k_per_doc",
+        "candidate_k",
+        "max_total_passages",
+        "max_candidate_pairs",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_or_float_compare_ints(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Numeric comparison parameter must be an integer, not a boolean.")
+        if isinstance(value, float):
+            raise ValueError("Numeric comparison parameter must be an integer, not a float.")
+        return value
+
+    @field_validator("doc_ids")
+    @classmethod
+    def _validate_compare_doc_ids(cls, value: list[str]) -> list[str]:
+        if len(value) < MIN_MULTI_DOC_SELECTION:
+            raise ValueError(
+                f"doc_ids must contain at least {MIN_MULTI_DOC_SELECTION} document IDs."
+            )
+        if len(value) > MAX_SELECTED_DOC_IDS:
+            raise ValueError(
+                f"doc_ids cannot contain more than {MAX_SELECTED_DOC_IDS} document IDs."
+            )
+
+        seen: set[str] = set()
+        cleaned: list[str] = []
+        for idx, raw_id in enumerate(value):
+            stripped = raw_id.strip()
+            if not stripped:
+                raise ValueError(f"doc_ids[{idx}] must not be empty or whitespace-only.")
+            if len(stripped) > 128:
+                raise ValueError(
+                    f"doc_ids[{idx}] must be at most 128 characters long."
+                )
+            if stripped in seen:
+                raise ValueError(
+                    f"doc_ids must not contain duplicate document IDs ({stripped!r})."
+                )
+            seen.add(stripped)
+            cleaned.append(stripped)
+        return cleaned
+
+    @field_validator("focus_topic")
+    @classmethod
+    def _validate_compare_focus_topic(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError(
+                "focus_topic must not be empty or whitespace-only when provided."
+            )
+        return stripped
+
+    @field_validator("top_k_per_doc")
+    @classmethod
+    def _validate_compare_top_k_per_doc(cls, value: int) -> int:
+        max_top_k = get_settings().retrieval_max_top_k
+        if value > max_top_k:
+            raise ValueError(f"top_k_per_doc must not exceed {max_top_k}.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_total_passages_covers_docs(self) -> "DocumentCompareRequest":
+        if (
+            self.max_total_passages is not None
+            and self.max_total_passages < len(self.doc_ids)
+        ):
+            raise ValueError(
+                f"max_total_passages ({self.max_total_passages}) must be at least "
+                f"the number of selected documents ({len(self.doc_ids)})."
+            )
+        return self
+
+
+class ComparedDocumentSummary(BaseModel):
+    """Per-document summary and evidence coverage metrics for a comparison run."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    doc_id: str
+    title: str
+    page_count: int = Field(..., ge=1)
+    is_shared: bool = False
+    retrieved_passage_count: int = Field(..., ge=0)
+    extracted_claim_count: int = Field(..., ge=0)
+    has_sufficient_evidence: bool
+
+
+class ComparisonExtractedClaimResponse(BaseModel):
+    """Verified extracted claim with passage provenance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    claim_id: str
+    doc_id: str
+    document_title: str
+    chunk_id: str
+    page: int = Field(..., ge=1)
+    claim_text: str
+    topic: str
+    metric: str | None = None
+    dataset: str | None = None
+    setting: str | None = None
+    reported_value: str | None = None
+    polarity: ClaimPolarity | None = None
+    evidence_span: str | None = None
+    source_excerpt: str
+
+
+class ComparisonFindingResponse(BaseModel):
+    """Structured cross-document comparison finding with verified dual provenance."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: str
+    outcome: ComparisonOutcome
+    category: ContradictionCategory | None = None
+
+    claim_a_id: str
+    doc_a_id: str
+    doc_a_title: str
+    chunk_a_id: str
+    page_a: int = Field(..., ge=1)
+    claim_a_text: str
+    source_excerpt_a: str
+    evidence_span_a: str | None = None
+
+    claim_b_id: str
+    doc_b_id: str
+    doc_b_title: str
+    chunk_b_id: str
+    page_b: int = Field(..., ge=1)
+    claim_b_text: str
+    source_excerpt_b: str
+    evidence_span_b: str | None = None
+
+    explanation: str
+    setting_differences: str | None = None
+    confidence: ConfidenceLevel
+    uncertainty_reason: str | None = None
+
+
+class ComparisonCountsResponse(BaseModel):
+    """Aggregate pipeline counts across retrieval, claim extraction, and verification."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    selected_document_count: int = Field(..., ge=2)
+    total_passages_retrieved: int = Field(..., ge=0)
+    raw_extracted_claim_count: int = Field(..., ge=0)
+    extracted_claim_count: int = Field(..., ge=0)
+    claim_rejection_count: int = Field(..., ge=0)
+    comparable_pair_count: int = Field(..., ge=0)
+    incomparable_pair_count: int = Field(..., ge=0)
+    excluded_same_doc_count: int = Field(..., ge=0)
+    excluded_same_chunk_count: int = Field(..., ge=0)
+    insufficient_evidence_pair_count: int = Field(..., ge=0)
+    skipped_over_cap_count: int = Field(..., ge=0)
+    verified_finding_count: int = Field(..., ge=0)
+    rejected_finding_count: int = Field(..., ge=0)
+    contradiction_count: int = Field(..., ge=0)
+    no_contradiction_count: int = Field(..., ge=0)
+    incomparable_count: int = Field(..., ge=0)
+    uncertain_count: int = Field(..., ge=0)
+    insufficient_evidence_count: int = Field(..., ge=0)
+
+
+class DocumentCompareResponse(BaseModel):
+    """Structured response returned by POST /documents/compare."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    comparison_id: UUID
+    focus_topic: str | None = None
+    selected_doc_ids: list[str]
+    documents: list[ComparedDocumentSummary]
+    per_doc_passage_counts: dict[str, int]
+    coverage_warnings: list[str] = Field(default_factory=list)
+    claims: list[ComparisonExtractedClaimResponse] = Field(default_factory=list)
+    findings: list[ComparisonFindingResponse] = Field(default_factory=list)
+    counts: ComparisonCountsResponse
+    abstained: bool
+    abstention_reason: str | None = None
+    verification_status: ComparisonVerificationStatus
+    verification_is_valid: bool
+    semantic_faithfulness_checked: bool = False
+    verification_limitations: str
+    rejection_reasons: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _validate_verification_invariants(self) -> "DocumentCompareResponse":
+        if self.semantic_faithfulness_checked:
+            raise ValueError(
+                "semantic_faithfulness_checked must remain False for structural provenance verification."
+            )
+        verified_count = self.counts.verified_finding_count
+        rejected_count = self.counts.rejected_finding_count
+        if verified_count != len(self.findings):
+            raise ValueError(
+                "counts.verified_finding_count must match len(findings)."
+            )
+        if self.verification_status == "verified":
+            if not self.verification_is_valid or rejected_count != 0 or verified_count == 0:
+                raise ValueError(
+                    "verification_status='verified' requires verification_is_valid=True, "
+                    "verified_finding_count > 0, and rejected_finding_count == 0."
+                )
+        elif self.verification_status == "partially_verified":
+            if self.verification_is_valid or verified_count == 0 or rejected_count == 0:
+                raise ValueError(
+                    "verification_status='partially_verified' requires verification_is_valid=False, "
+                    "verified_finding_count > 0, and rejected_finding_count > 0."
+                )
+        elif self.verification_status == "rejected":
+            if self.verification_is_valid or verified_count != 0 or rejected_count == 0:
+                raise ValueError(
+                    "verification_status='rejected' requires verification_is_valid=False, "
+                    "verified_finding_count == 0, and rejected_finding_count > 0."
+                )
+        elif self.verification_status == "not_applicable":
+            if not self.verification_is_valid or verified_count != 0 or rejected_count != 0:
+                raise ValueError(
+                    "verification_status='not_applicable' requires verification_is_valid=True, "
+                    "verified_finding_count == 0, and rejected_finding_count == 0."
+                )
+        return self

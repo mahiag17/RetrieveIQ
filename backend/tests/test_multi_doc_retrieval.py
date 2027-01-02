@@ -40,7 +40,9 @@ from app.ingestion.pipeline import (  # noqa: E402
 )
 from app.llm.base import BaseLLM  # noqa: E402
 from app.retrieval import (  # noqa: E402
+    MAX_CANDIDATE_K,
     MAX_SELECTED_DOC_IDS,
+    MAX_TOTAL_PASSAGES,
     BM25Retriever,
     CrossEncoderReranker,
     DenseRetriever,
@@ -800,6 +802,112 @@ class TestStage111MultiDocRetrieval(unittest.TestCase):
             cited_docs = {c["doc_id"] for c in turn["citations"]}
             self.assertTrue(cited_docs)
             self.assertTrue(cited_docs.issubset({"doc_alpha", "doc_beta"}))
+
+    def test_candidate_k_and_max_total_passages_bounds_before_dispatch(self) -> None:
+        self.assertEqual(MAX_CANDIDATE_K, 50)
+        self.assertEqual(MAX_TOTAL_PASSAGES, 25)
+
+        dispatch_calls: list[dict[str, Any]] = []
+        inner_dispatcher = self.dispatcher
+
+        class _CountingDispatcher:
+            def retrieve(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+                dispatch_calls.append(dict(kwargs))
+                return inner_dispatcher.retrieve(*args, **kwargs)
+
+        spy_dispatcher = _CountingDispatcher()
+
+        with self.SessionFactory() as db:
+            # candidate_k valid boundary values: 1 and 50
+            for valid_ck in (1, 50):
+                dispatch_calls.clear()
+                res = retrieve_balanced_by_documents(
+                    "tokenshared metric",
+                    db,
+                    spy_dispatcher,
+                    user_id=self.alice.id,
+                    doc_ids=["doc_alpha", "doc_beta"],
+                    method="hybrid_rerank",
+                    top_k_per_doc=2,
+                    candidate_k=valid_ck,
+                )
+                self.assertEqual(len(dispatch_calls), 2)
+                self.assertTrue(all(c["candidate_k"] == valid_ck for c in dispatch_calls))
+                self.assertGreaterEqual(len(res["passages"]), 1)
+
+            # candidate_k invalid values rejected BEFORE any dispatcher.retrieve() call
+            for bad_ck in (0, -1, 51, True, 1.5, "10"):
+                dispatch_calls.clear()
+                with self.subTest(candidate_k=bad_ck):
+                    with self.assertRaises(InvalidDocumentSelectionError):
+                        retrieve_balanced_by_documents(
+                            "tokenshared metric",
+                            db,
+                            spy_dispatcher,
+                            user_id=self.alice.id,
+                            doc_ids=["doc_alpha", "doc_beta"],
+                            candidate_k=bad_ck,  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(dispatch_calls, [])
+
+            # max_total_passages valid boundaries: 2 (for 2 docs) and 25
+            for valid_total in (2, 25):
+                dispatch_calls.clear()
+                res = retrieve_balanced_by_documents(
+                    "tokenshared metric",
+                    db,
+                    spy_dispatcher,
+                    user_id=self.alice.id,
+                    doc_ids=["doc_alpha", "doc_beta"],
+                    method="bm25",
+                    top_k_per_doc=2,
+                    max_total_passages=valid_total,
+                )
+                self.assertEqual(len(dispatch_calls), 2)
+                self.assertLessEqual(len(res["passages"]), valid_total)
+
+            # max_total_passages invalid values rejected BEFORE any dispatcher.retrieve() call
+            for bad_total in (0, -1, 26, True, 1.5, "5"):
+                dispatch_calls.clear()
+                with self.subTest(max_total_passages=bad_total):
+                    with self.assertRaises(InvalidDocumentSelectionError):
+                        retrieve_balanced_by_documents(
+                            "tokenshared metric",
+                            db,
+                            spy_dispatcher,
+                            user_id=self.alice.id,
+                            doc_ids=["doc_alpha", "doc_beta"],
+                            max_total_passages=bad_total,  # type: ignore[arg-type]
+                        )
+                    self.assertEqual(dispatch_calls, [])
+
+            # max_total_passages below selected document count rejected BEFORE dispatch (no silent clamping)
+            dispatch_calls.clear()
+            with self.assertRaises(InvalidDocumentSelectionError):
+                retrieve_balanced_by_documents(
+                    "tokenshared metric",
+                    db,
+                    spy_dispatcher,
+                    user_id=self.alice.id,
+                    doc_ids=["doc_alpha", "doc_beta", "doc_gamma"],
+                    max_total_passages=2,
+                )
+            self.assertEqual(dispatch_calls, [])
+
+            # Exactly matching selected document count (e.g., 3 for 3 docs) succeeds
+            dispatch_calls.clear()
+            res_exact = retrieve_balanced_by_documents(
+                "tokenshared metric",
+                db,
+                spy_dispatcher,
+                user_id=self.alice.id,
+                doc_ids=["doc_alpha", "doc_beta", "doc_gamma"],
+                method="bm25",
+                top_k_per_doc=2,
+                max_total_passages=3,
+            )
+            self.assertEqual(len(dispatch_calls), 3)
+            self.assertEqual(len(res_exact["passages"]), 3)
 
 
 if __name__ == "__main__":
